@@ -200,6 +200,28 @@ def in_collab_dir(path: str, cwd: Path, env: Env) -> bool:
     return _is_inside(str(target if target.is_absolute() else cwd / target), folder)
 
 
+_GLOB = re.compile(r"[*?\[{]")
+
+
+def collab_file_target(path: str, cwd: Path, env: Env) -> bool:
+    """Whether a file command (`mkdir`, `rm`, `mv`, `cp` …) may act on this shell argument because it is
+    Claude's own: strictly inside .collab/, never the folder itself, whose removal would take the reviewer
+    notes with it. A pattern is accepted only below a subfolder (`.collab/tasks/*.md`): `.collab/*` could
+    match the notes. `~`, `$VAR` and command substitution are unknown: no."""
+    if not path or any(mark in path for mark in ("$", "`", "~")):
+        return False
+    literal = path
+    pattern = _GLOB.search(path)
+    if pattern:
+        if ".." in path:
+            return False
+        literal = path[:pattern.start()].rpartition("/")[0]  # the folder the pattern is expanded in
+    if not literal or not in_collab_dir(literal, cwd, env):
+        return False
+    target = Path(_native_path(literal)).expanduser()
+    return not _is_inside(str(collab_dir(env)), target if target.is_absolute() else cwd / target)
+
+
 NOTES_PATH = COLLAB_DIR / "reviewer-notes.md"  # relative to the project root
 NOTES_HEADER = (
     "# Reviewer notes\n\n"
@@ -438,13 +460,33 @@ def _subcommand(args: list) -> str:
     return ""
 
 
-def bash_write_reason(command: str, config: dict, skip_git: bool = False, safe_target=None) -> str | None:
+# File commands that are fine when everything they touch is Claude's own (.collab/). `cp` only writes its
+# last argument; the others change every argument.
+_OWN_FILE_COMMANDS = ("mkdir", "rmdir", "touch", "rm", "mv", "cp")
+_MOVES_SHELL = ("cd", "pushd", "popd")  # after these a relative path no longer means what it says
+
+
+def _own_file_command(words: list, own_target) -> bool:
+    """`mkdir -p .collab/tasks`, `mv .collab/a.md .collab/b.md`, `cp src/app.py .collab/`: nothing outside
+    Claude's folder changes."""
+    name = _program_name(words[0])
+    paths = [w for w in words[1:] if not w.startswith("-")]
+    if name not in _OWN_FILE_COMMANDS or not paths:
+        return False
+    if name == "cp":
+        return len(paths) > 1 and own_target(paths[-1])
+    return all(own_target(p) for p in paths)
+
+
+def bash_write_reason(command: str, config: dict, skip_git: bool = False, safe_target=None,
+                      own_target=None) -> str | None:
     """Return a short description of why the command looks like a write, or None.
     skip_git: leave git calls to the git gate (a developer's /collab:commit|push|git covers them).
-    safe_target: an extra test for a redirect target that is fine to write (a report document)."""
+    safe_target: an extra test for a redirect target that is fine to write (a report document).
+    own_target: a test for a path Claude may create, move and delete freely (inside .collab/)."""
     cfg = config["bash"]
     for script in _nested_scripts(command):
-        reason = bash_write_reason(script, config, skip_git, safe_target)
+        reason = bash_write_reason(script, config, skip_git, safe_target, own_target)
         if reason:
             return reason
     stripped = _strip_literals(command)
@@ -453,7 +495,10 @@ def bash_write_reason(command: str, config: dict, skip_git: bool = False, safe_t
         if target not in cfg["safe_redirect_targets"] and not (safe_target and safe_target(target)):
             return f"output redirected to a file ({target})"
 
-    for segment in _SEPARATOR.split(stripped):
+    segments = _SEPARATOR.split(stripped)
+    if any(s.split()[:1] and _program_name(s.split()[0]) in _MOVES_SHELL for s in segments):
+        own_target = None  # `cd src && rm .collab/x` is not the project's .collab/
+    for segment in segments:
         words = _command_words(segment, cfg["wrappers"])
         if skip_git and words and _program_name(words[0]) == "git":
             continue
@@ -461,6 +506,9 @@ def bash_write_reason(command: str, config: dict, skip_git: bool = False, safe_t
             files = [w for w in words[1:] if not w.startswith("-")]
             if files and all(safe_target(f) for f in files):
                 continue
+        # `xargs rm .collab/a` also removes whatever comes in on stdin
+        if own_target and words and "xargs" not in segment.split() and _own_file_command(words, own_target):
+            continue
         reason = _segment_write_reason(words, command, cfg)
         if reason:
             return reason
@@ -540,10 +588,11 @@ def powershell_write_reason(command: str, config: dict, skip_git: bool = False) 
     return None
 
 
-def shell_write_reason(tool: str, command: str, config: dict, skip_git: bool = False, safe_target=None) -> str | None:
+def shell_write_reason(tool: str, command: str, config: dict, skip_git: bool = False, safe_target=None,
+                       own_target=None) -> str | None:
     if tool == "PowerShell":
         return powershell_write_reason(command, config, skip_git)
-    return bash_write_reason(command, config, skip_git, safe_target)
+    return bash_write_reason(command, config, skip_git, safe_target, own_target)
 
 
 # --------------------------------------------------------------------------- #
@@ -1084,7 +1133,8 @@ def decide_pre_tool_use(event: dict, state: SessionState, env: Env) -> dict | No
     if tool in write_tools and _is_inside(_tool_path(tool_input), notes_file(env)):
         return _deny(NOTES_PROTECT_MESSAGE)
     command = tool_input.get("command") or ""
-    if tool in SHELL_TOOLS and NOTES_PATH.name in command and shell_write_reason(tool, command, env.config):
+    # (any letter case: on macOS and Windows REVIEWER-NOTES.md is the same file)
+    if tool in SHELL_TOOLS and NOTES_PATH.name in command.lower() and shell_write_reason(tool, command, env.config):
         return _deny(NOTES_PROTECT_MESSAGE)
     cwd = Path(event.get("cwd") or env.project_dir)
     # .collab/ (the project map, analysis, reports) is Claude's folder, not code: writable in every stage,
@@ -1095,6 +1145,7 @@ def decide_pre_tool_use(event: dict, state: SessionState, env: Env) -> dict | No
     if tool in write_tools and is_report(_tool_path(tool_input), cwd, state, env, register=state.stage == "discussing"):
         return None
     collab_target = lambda target: in_collab_dir(target, cwd, env)  # noqa: E731 — `cmd > .collab/x.txt` is fine
+    collab_file = lambda target: collab_file_target(target, cwd, env)  # noqa: E731 — so is `mkdir .collab/tasks`
 
     if state.stage != "off" and tool in SHELL_TOOLS:
         denied = _git_denied(tool, tool_input.get("command") or "", state, env)
@@ -1110,7 +1161,8 @@ def decide_pre_tool_use(event: dict, state: SessionState, env: Env) -> dict | No
         if tool in write_tools and _is_inside(_tool_path(tool_input), env.project_dir):
             return _deny(PAUSED_MESSAGE, PAUSED_HINT)
         if tool in SHELL_TOOLS:
-            reason = shell_write_reason(tool, tool_input.get("command") or "", env.config, skip_git, collab_target)
+            reason = shell_write_reason(tool, tool_input.get("command") or "", env.config, skip_git, collab_target,
+                                        collab_file)
             return _deny(f"{PAUSED_MESSAGE} (detected: {reason})", PAUSED_HINT) if reason else None
         if tool == "TaskUpdate" and tool_input.get("status") in ("in_progress", "completed"):
             return _deny(PAUSED_MESSAGE, PAUSED_HINT)
@@ -1128,7 +1180,8 @@ def decide_pre_tool_use(event: dict, state: SessionState, env: Env) -> dict | No
     if tool in SHELL_TOOLS:
         # `pytest > test-report.txt`: output saved into a new report file is not a change to the code
         reason = shell_write_reason(tool, tool_input.get("command") or "", env.config, skip_git,
-                                    lambda target: collab_target(target) or is_report(target, cwd, state, env, register=True))
+                                    lambda target: collab_target(target) or is_report(target, cwd, state, env, register=True),
+                                    collab_file)
         if reason:
             return _deny(f"{GATE_MESSAGE} (detected: {reason})", _gate_hint(state))
     return None

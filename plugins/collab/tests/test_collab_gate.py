@@ -697,6 +697,34 @@ class CollabFolder(GateTestCase):
                     event = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(self.project)}
                     self.assertIsNone(g.decide_pre_tool_use(event, state, self.env))
 
+    def shell(self, state, command):
+        event = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(self.project)}
+        return g.decide_pre_tool_use(event, state, self.env)
+
+    def test_file_commands_inside_the_folder_are_allowed_in_every_stage(self):
+        (self.project / ".collab" / "tasks").mkdir(parents=True)
+        for command in ("mkdir -p .collab/tasks/done", "touch .collab/tasks/1.md",
+                        "mv .collab/tasks/1.md .collab/tasks/done/1.md", "cp src/app.py .collab/tasks/app.py.txt",
+                        "rm -rf .collab/tasks/done", "rm .collab/tasks/*.md", f"rm {self.project}/.collab/old.md",
+                        "mkdir -p .collab/tasks && git log > .collab/tasks/log.txt"):
+            for name, state in self.states():
+                with self.subTest(command=command, stage=name):
+                    self.assertIsNone(self.shell(state, command))
+
+    def test_file_commands_that_reach_outside_the_folder_are_gated(self):
+        (self.project / ".collab" / "tasks").mkdir(parents=True)
+        (self.project / ".collab" / "reviewer-notes.md").write_text("x", encoding="utf-8")
+        for command in (
+                "rm -rf .collab", "rm -rf .collab/", "rm .collab/*", "rm .collab/r*",  # would take the reviewer notes
+                "rm .collab/reviewer-notes.md", "rm .collab/REVIEWER-NOTES.md",
+                "mv .collab/tasks/1.md .collab/reviewer-notes.md",
+                "rm .collab/a.md src/app.py", "mv src/app.py .collab/app.py", "cp .collab/a.md src/app.py",
+                "rm .collab/../src/app.py", "rm .collab/tasks/*/../../../src/app.py", "rm .collab/$X",
+                "cd src && rm .collab/a.md", "git ls-files | xargs rm .collab/a.md", "mkdir tasks", "rm"):
+            for name in ("discussing", "paused"):
+                with self.subTest(command=command, stage=name):
+                    self.assertEqual(self.decision(self.shell(g.SessionState(**self.STATES[name]), command)), "deny")
+
     def test_code_next_to_it_is_still_gated(self):
         code = str(self.project / "src" / "app.py")
         self.assertEqual(self.decision(self.pre(g.SessionState(), "Write", file_path=code)), "deny")

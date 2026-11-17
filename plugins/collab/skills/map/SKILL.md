@@ -1,8 +1,7 @@
 ---
 name: map
-description: Reverse-engineer the whole project into one Markdown file (.collab/project-map.md) — stack, architecture diagrams, endpoints, data and connections, logic, file relations — so later sessions start from it instead of re-exploring
+description: Reverse-engineer the whole project into one Markdown file (.collab/project-map.md) — stack, architecture diagrams, endpoints, data and connections, logic, file relations — so later sessions start from it instead of re-exploring. Use when the developer runs /collab:map or asks in plain words for a map or overview of the whole project ("make a project map", "сделай мапу проекта", "зроби мапу проєкту", "describe how this project is built"), in any stage, without an agreement.
 argument-hint: [focus area, optional]
-disable-model-invocation: true
 ---
 
 The developer asked for a full map of this project. Focus (may be empty; if given, map the whole project briefly and this area in depth): $ARGUMENTS
