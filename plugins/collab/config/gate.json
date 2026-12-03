@@ -9,7 +9,8 @@
   "explain_after_write_modes": [
     "learning",
     "collaborative",
-    "review"
+    "review",
+    "explanation"
   ],
   "review_heading_pattern": "^#{1,3}\\s*(Итоговый (разбор|обзор)|Підсумковий (розбір|огляд)|Final review)\\b",
   "verification_heading_pattern": "^#{2,4}\\s*(\\d+\\.\\s*)?(Проверка|Перевірка|Verification)\\b",

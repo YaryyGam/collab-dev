@@ -1,7 +1,7 @@
 ---
 name: mode
-description: Switch the collaborative development mode for this session — learning, collaborative or review
-argument-hint: learning | collaborative | review
+description: Switch the collaborative development mode for this session — learning, collaborative, review or explanation
+argument-hint: learning | collaborative | review | explanation
 disable-model-invocation: true
 ---
 

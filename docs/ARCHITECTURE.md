@@ -51,7 +51,7 @@ Before any code change, Claude Code must go through a cycle with the developer: 
 
 ### State
 
-`${CLAUDE_PLUGIN_DATA}/sessions/<session_id>.json` — mode, stage (`discussing | agreed | skipped | off`), agreement text, changed files, count of closed units, the branch check's last fetch time and the upstream commit the developer is being asked about. One file per session: parallel sessions don't interfere; `CLAUDE_PLUGIN_DATA` survives plugin updates. Writes are atomic (`os.replace`).
+`${CLAUDE_PLUGIN_DATA}/sessions/<session_id>.json` — mode (`learning | collaborative | review | explanation`; in `explanation` the gate is off and `Stop` only checks that the turn's changed files are explained), stage (`discussing | agreed | skipped | off`), agreement text, changed files, count of closed units, the branch check's last fetch time and the upstream commit the developer is being asked about. One file per session: parallel sessions don't interfere; `CLAUDE_PLUGIN_DATA` survives plugin updates. Writes are atomic (`os.replace`).
 
 `${CLAUDE_PLUGIN_DATA}/journal.jsonl` — a local log of switches (`agree/skip/off/on/done/mode`). Never sent anywhere.
 

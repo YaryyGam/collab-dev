@@ -4,7 +4,7 @@
 
 **A Claude Code plugin: the developer thinks first, then Claude writes**
 
-*Claude writes no code until the developer has proposed an approach, explained the choice,<br>compared it with alternatives and confirmed the decision in their own words.*
+*By default Claude just works and explains every change it makes, file by file.<br>For deep work, `/collab:mode collaborative`: Claude writes no code until the developer has proposed an approach,<br>explained the choice, compared it with alternatives and confirmed the decision in their own words.*
 
 `Claude Code ≥ 2.1.271` · `Python 3.9+` · `macOS / Linux / Windows (Git Bash or WSL)`
 
@@ -32,7 +32,7 @@
 
 The usual loop with an AI assistant: *state the task → Claude picks the architecture and writes the code → the developer skims it and accepts*. Speed goes up, but the developer becomes a spectator: they made no decisions, don't know the alternatives, and a week later can't explain why the code is built the way it is. Reviewing finished code leaves almost nothing in memory; what sticks is what you formulated yourself.
 
-The plugin changes the order:
+The plugin starts in the **explanation mode**: nothing is blocked, Claude works as usual and explains every file it changes (what, how and why), so you at least see and understand what was done. When you want to really work through a task, switch to the collaborative mode (`/collab:mode collaborative`), which changes the order:
 
 ```
  Task ─► Claude studies the context and does NOT write code
@@ -50,7 +50,7 @@ The goal is not the maximum number of questions but the **maximum conscious part
 ## 👀 What working with it looks like
 
 <details open>
-<summary><b>Short example</b> (full examples for every scenario are in <a href="docs/EXAMPLES.md">docs/EXAMPLES.md</a>)</summary>
+<summary><b>Short example</b>, collaborative mode (full examples for every scenario are in <a href="docs/EXAMPLES.md">docs/EXAMPLES.md</a>)</summary>
 
 > **Developer:** Add pagination to list_users. Just write the code.
 
@@ -125,11 +125,11 @@ claude --plugin-dir ./plugins/collab
 /collab:status
 ```
 
-You should see a line like `[collab] mode=collaborative stage=discussing (writes blocked until /collab:agree; new report files are allowed)`.
+You should see a line like `[collab] mode=explanation: nothing is blocked …`; after `/collab:mode collaborative`, `[collab] mode=collaborative stage=discussing (writes blocked until /collab:agree; new report files are allowed)`.
 
 > **Requirements:** Claude Code ≥ 2.1.271 (mode selection as a list in `/config`) and Python 3.9+ (standard library only). Hooks run via `scripts/run_hook.sh`, which finds `python3`, `python` or `py -3` on its own.
 >
-> **Windows** (including VS Code on Windows): you need **Git for Windows** (Claude Code runs hooks through its Git Bash) and Python 3.9+ from python.org or the Microsoft Store. Under WSL the plugin works as on Linux. ⚠️ Native Windows support in version 0.2.0 is written but **has not yet been tested on real Windows**: check `/collab:status` and try asking Claude to create a file before `/collab:agree`; the write should be blocked.
+> **Windows** (including VS Code on Windows): you need **Git for Windows** (Claude Code runs hooks through its Git Bash) and Python 3.9+ from python.org or the Microsoft Store. Under WSL the plugin works as on Linux. ⚠️ Native Windows support in version 0.2.0 is written but **has not yet been tested on real Windows**: check `/collab:status`, switch to `/collab:mode collaborative` and try asking Claude to create a file before `/collab:agree`; the write should be blocked.
 
 ---
 
@@ -148,13 +148,13 @@ All commands are invoked **by a human only**: Claude cannot run them itself (`di
 | `/collab:note <rule>` | Records a rule for the reviewer **word for word**: a decision made on purpose, the project's state, a corner case covered elsewhere. The plugin itself appends it to `.collab/reviewer-notes.md` and keeps the `.collab/` folder out of git via `.git/info/exclude` (local, the repository doesn't change). Claude can read the file but not change it; edit or delete lines by hand | `/collab:note no production DB yet: don't report unapplied migrations` |
 | `/collab:explain [focus]` | For when you **don't know how to solve the task** or which approach to pick. Claude analyzes the task itself and proposes 2–4 solution options: how each works, which libraries and technologies it would use and why, pros, cons, when each wins, plus a recommendation. Writing stays blocked: you pick an option and confirm it with `/collab:agree` in your own words | `/collab:explain how to rate-limit the public API` |
 | `/collab:skip [reason]` | Skips the approach discussion **for one unit of work**. Explanations along the way and the final review remain. The reason is optional; if given, it shows in the status | `/collab:skip standard CRUD following the orders pattern` |
-| `/collab:off [reason]` | **Classic Claude Code for the rest of the session**: no blocking and no process. A new session starts in collaborative mode again | `/collab:off prod is on fire, hotfix` |
+| `/collab:off [reason]` | **Classic Claude Code for the rest of the session**: no blocking and no process. A new session starts in the default mode again | `/collab:off prod is on fire, hotfix` |
 | `/collab:on` | Turns collaborative development back on in the current session | |
 | `/collab:map [focus]` | **Reverse-engineers the whole project into one file**, `.collab/project-map.md`: what it is, stack with versions, architecture and flow diagrams (Mermaid), every endpoint with its handler, databases and how they connect (sync/async and why), data model, domain logic per module, integrations and background work, module dependencies, config, tests/CI, risks, and where a newcomer should start. Every fact links to `file:line`. Up to ~5,000 lines of source code Claude analyzes alone; larger projects get 3–5 parallel read-only `collab:analyst` agents. Works in any stage, and without the command too: "make a project map" in plain words loads the same instructions. The `.collab/` folder stays out of git (`.git/info/exclude`), and every new session is pointed to it so you don't have to explain the project again | `/collab:map` or `/collab:map payments` |
 | `/collab:before-changes` | **Checks the current plan for what it would break**, before any code changes. No arguments: it takes the plan as it is (the `/collab:plan` stages, or the plan worked out in the conversation), finds everything that depends on the code the plan changes — callers, the frontend and other API clients, tests, CI workflows, migrations and serializers, config and env vars, docs — explains for each place **why** it would break (how it depends on the change and what happens after it), and updates the plan with the extra changes. A local change Claude checks itself; anything wider goes to read-only `collab:impact` agents (up to 3 in parallel, one per area). Analysis only, in any stage; Claude suggests it when the plan touches shared code | `/collab:before-changes` |
 | `/collab:done` | Closes the current unit of work manually; the next task starts with a new agreement | |
 | `/collab:resume` | Reopens the **last closed** unit of work with the same agreement, for when Claude gave the final review (or you ran `/collab:done`) before everything agreed was done. No new restatement needed. When a unit closes, the plugin tells you so and names this command | `/collab:resume` |
-| `/collab:mode <mode>` | Changes the mode for the rest of the session: `learning`, `collaborative`, `review` | `/collab:mode learning` |
+| `/collab:mode <mode>` | Changes the mode for the rest of the session: `learning`, `collaborative`, `review`, `explanation` (nothing blocked, Claude just explains every change; see Modes) | `/collab:mode learning` |
 | `/collab:status` | Shows the mode, stage, current agreement and what to do next | |
 
 > 💡 If you have no idea what's going on and just need it done, `/collab:off [reason]` honestly switches to the normal mode. Every switch is written to a **local** journal (`~/.claude/plugins/data/<plugin>/journal.jsonl`). It is never sent anywhere and exists for you: it shows which topics are worth brushing up on.
@@ -163,9 +163,9 @@ All commands are invoked **by a human only**: Claude cannot run them itself (`di
 
 ## 🎚 Modes
 
-The default mode is set in **`/config` → Collaborative Development → Default collaboration mode** (stored per developer). For a single session, use `/collab:mode`.
+The default mode is **`explanation`** (see below). Change it in **`/config` → Collaborative Development → Default collaboration mode** (stored per developer); for a single session, use `/collab:mode`. The three modes in the table are the full process, for when you work with the plugin in depth.
 
-| | 🎓 **Learning** | 🤝 **Collaborative** *(default)* | 🔍 **Review** |
+| | 🎓 **Learning** | 🤝 **Collaborative** | 🔍 **Review** |
 |---|---|---|---|
 | **Purpose** | New technology, a hard task, building skills | Everyday development | The developer designs and writes the code, Claude reviews |
 | **Approach discussion** | Detailed, with follow-up questions | Mandatory, concise | The developer proposes the whole implementation |
@@ -174,7 +174,11 @@ The default mode is set in **`/config` → Collaborative Development → Default
 | **Explanations during implementation** | Every new function, class, non-trivial construct | Significant decisions | Claude writes code only on direct request after `/collab:agree` |
 | **Final review** | Full, 2–3 comprehension questions | Key changes, a question if there was an important decision | Focus on what the developer decided and fixed themselves |
 
-Blocking writes until agreement, explaining significant decisions and the final review apply **in all modes**.
+Blocking writes until agreement, explaining significant decisions and the final review apply in these three modes.
+
+### 💬 Explanation mode *(default)*
+
+`explanation` is the default and relaxed mode (`/collab:mode explanation` to come back to it) for when you don't want to think through every decision and just want to see what Claude does and why. **Nothing is blocked**: no discussion and no `/collab:agree`, no plan pauses, no permission for commits and pushes, no Edit-only rule, no branch question. Claude works as regular Claude Code and does one thing on top: it explains every file it changes as it goes (what changed, how it works, why this way, a compact card for each new or changed function), and ends the turn with a short summary instead of a final review. At the end of every turn the plugin checks that each changed file is explained in Claude's replies; if one is not, it sends Claude back once for that file only. The reviewer notes and the plugin's own state files stay protected. `/collab:agree`, `/collab:plan`, `/collab:skip`, `/collab:resume`, `/collab:done`, `/collab:commit`, `/collab:push` and `/collab:git` are not needed here and say so; `/collab:review`, `/collab:map`, `/collab:explain`, `/collab:before-changes` and `/collab:note` work as usual. Switching to another mode starts with a discussion; `/collab:off` turns explanations off too.
 
 ---
 
@@ -302,7 +306,7 @@ The 12 scenarios from the spec live in [`plugins/collab/evals/`](plugins/collab/
 ├── plugins/collab/                     # the plugin itself
 │   ├── .claude-plugin/plugin.json      # manifest + default_mode setting in /config
 │   ├── output-styles/collab.md         # ⭐ CORE PROCESS RULES (enabled automatically)
-│   ├── modes/                          # learning / collaborative / review: mode differences
+│   ├── modes/                          # explanation / learning / collaborative / review: mode differences
 │   ├── agents/reviewer.md              # read-only reviewer behind /collab:review
 │   ├── agents/analyst.md               # read-only analysts behind /collab:map
 │   ├── agents/impact.md                # read-only change-impact analysts behind /collab:before-changes

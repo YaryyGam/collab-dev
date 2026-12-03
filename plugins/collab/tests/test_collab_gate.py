@@ -20,13 +20,19 @@ import collab_gate as g  # noqa: E402
 CONFIG = g.load_config()
 
 
+def gated_state(**fields):
+    """Most tests check the gate, which the default explanation mode turns off: they run in collaborative."""
+    fields.setdefault("mode", "collaborative")
+    return g.SessionState(**fields)
+
+
 class GateTestCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         root = Path(self._tmp.name)
         self.project = root / "project"
         self.project.mkdir()
-        self.env = g.Env(data_dir=root / "data", project_dir=self.project, config=CONFIG)
+        self.env = g.Env(data_dir=root / "data", project_dir=self.project, config=CONFIG, default_mode="collaborative")
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -93,21 +99,21 @@ class BashWriteDetection(unittest.TestCase):
 
 class PreToolUseGate(GateTestCase):
     def test_discussing_denies_writes_inside_project(self):
-        state = g.SessionState()
+        state = gated_state()
         self.assertEqual(self.decision(self.pre(state, "Write", file_path=str(self.project / "a.py"))), "deny")
         self.assertEqual(self.decision(self.pre(state, "Edit", file_path=str(self.project / "a.py"))), "deny")
         self.assertEqual(self.decision(self.pre(state, "NotebookEdit", notebook_path=str(self.project / "n.ipynb"))), "deny")
         self.assertEqual(self.decision(self.pre(state, "Bash", command="rm a.py")), "deny")
 
     def test_discussing_allows_reads_and_writes_outside_project(self):
-        state = g.SessionState()
+        state = gated_state()
         self.assertIsNone(self.pre(state, "Bash", command="git diff"))
         self.assertIsNone(self.pre(state, "Write", file_path="/tmp/scratch/notes.md"))
 
     def test_open_stages_allow_writes(self):
         for stage in ("agreed", "skipped", "off"):
             with self.subTest(stage=stage):
-                state = g.SessionState(stage=stage)
+                state = gated_state(stage=stage)
                 self.assertIsNone(self.pre(state, "Write", file_path=str(self.project / "a.py")))
                 self.assertIsNone(self.pre(state, "Bash", command="rm a.py"))
 
@@ -115,12 +121,12 @@ class PreToolUseGate(GateTestCase):
         target = self.env.data_dir / "sessions" / "s.json"
         for stage in ("discussing", "agreed", "skipped", "off"):
             with self.subTest(stage=stage):
-                state = g.SessionState(stage=stage)
+                state = gated_state(stage=stage)
                 self.assertEqual(self.decision(self.pre(state, "Write", file_path=str(target))), "deny")
                 self.assertEqual(self.decision(self.pre(state, "Bash", command=f"cat {target}")), "deny")
 
     def test_deny_reason_explains_how_to_unlock(self):
-        out = self.pre(g.SessionState(), "Write", file_path=str(self.project / "a.py"))
+        out = self.pre(gated_state(), "Write", file_path=str(self.project / "a.py"))
         self.assertIn("/collab:agree", out["hookSpecificOutput"]["permissionDecisionReason"])
 
 
@@ -128,14 +134,14 @@ class Commands(GateTestCase):
     AGREEMENT = "offset pagination through limit and offset because the table is small"
 
     def test_agree_requires_own_words(self):
-        state = g.SessionState()
+        state = gated_state()
         out, journal = self.command(state, "collab:agree", "ok")
         self.assertEqual(out["decision"], "block")
         self.assertEqual(state.stage, "discussing")
         self.assertEqual(journal, [])
 
     def test_agree_opens_unit(self):
-        state = g.SessionState(changed_files=["old.py"])
+        state = gated_state(changed_files=["old.py"])
         out, journal = self.command(state, "collab:agree", self.AGREEMENT)
         self.assertNotIn("decision", out)
         self.assertEqual(state.stage, "agreed")
@@ -145,7 +151,7 @@ class Commands(GateTestCase):
         self.assertEqual(journal, [("agree", self.AGREEMENT)])
 
     def test_agree_while_off_is_refused(self):
-        state = g.SessionState(stage="off")
+        state = gated_state(stage="off")
         out, _ = self.command(state, "collab:agree", self.AGREEMENT)
         self.assertEqual(out["decision"], "block")
         self.assertEqual(state.stage, "off")
@@ -153,40 +159,40 @@ class Commands(GateTestCase):
     def test_skip_and_off_need_no_reason(self):
         for name, stage in (("collab:skip", "skipped"), ("collab:off", "off")):
             with self.subTest(name=name):
-                state = g.SessionState()
+                state = gated_state()
                 out, journal = self.command(state, name, "  ")
                 self.assertNotIn("decision", out)
                 self.assertEqual((state.stage, journal), (stage, [(name.split(":")[1], "")]))
-        state = g.SessionState()
+        state = gated_state()
         self.command(state, "collab:skip")
         self.assertNotIn('""', g.status_line(state))
         self.command(state, "collab:skip", "trivial rename")
         self.assertIn('"trivial rename"', g.status_line(state))
 
     def test_explain_keeps_writes_blocked(self):
-        state = g.SessionState()
+        state = gated_state()
         out, journal = self.command(state, "collab:explain", "rate limiting")
         self.assertNotIn("decision", out)
         self.assertIn("stage=discussing", out["hookSpecificOutput"]["additionalContext"])
         self.assertEqual(state.stage, "discussing")
         self.assertEqual(journal, [("explain", "rate limiting")])
-        out, _ = self.command(g.SessionState(stage="off"), "collab:explain")
+        out, _ = self.command(gated_state(stage="off"), "collab:explain")
         self.assertEqual(out["decision"], "block")
 
     def test_off_then_on(self):
-        state = g.SessionState()
+        state = gated_state()
         self.command(state, "collab:off", "urgent hotfix")
         self.assertEqual(state.stage, "off")
         self.command(state, "collab:on")
         self.assertEqual(state.stage, "discussing")
 
     def test_done_closes_unit(self):
-        state = g.SessionState(stage="agreed", agreement="x", changed_files=["a.py"])
+        state = gated_state(stage="agreed", agreement="x", changed_files=["a.py"])
         self.command(state, "collab:done")
         self.assertEqual((state.stage, state.changed_files, state.units_closed), ("discussing", [], 1))
 
     def test_mode_switch_injects_mode_rules(self):
-        state = g.SessionState()
+        state = gated_state()
         out, _ = self.command(state, "collab:mode", "learning")
         self.assertEqual(state.mode, "learning")
         self.assertIn("Mode: Learning", out["hookSpecificOutput"]["additionalContext"])
@@ -195,7 +201,7 @@ class Commands(GateTestCase):
         self.assertEqual(state.mode, "learning")
 
     def test_foreign_commands_are_ignored(self):
-        state = g.SessionState()
+        state = gated_state()
         for name in ("other:agree", "agree", "review"):
             with self.subTest(name=name):
                 self.assertEqual(self.command(state, name, self.AGREEMENT), (None, []))
@@ -213,33 +219,33 @@ class StopCheck(GateTestCase):
         return g.decide_stop(event, state, self.env)
 
     def test_no_check_outside_open_unit(self):
-        self.assertIsNone(self.stop(g.SessionState(), "done"))
-        self.assertIsNone(self.stop(g.SessionState(stage="off", changed_files=["a"]), "done"))
+        self.assertIsNone(self.stop(gated_state(), "done"))
+        self.assertIsNone(self.stop(gated_state(stage="off", changed_files=["a"]), "done"))
 
     def test_open_unit_without_changes_may_stop(self):
-        self.assertIsNone(self.stop(g.SessionState(stage="agreed"), "Starting with the data model."))
+        self.assertIsNone(self.stop(gated_state(stage="agreed"), "Starting with the data model."))
 
     def test_changes_without_review_are_blocked(self):
-        out = self.stop(g.SessionState(stage="agreed", changed_files=["a.py"]), "Done, all finished.")
+        out = self.stop(gated_state(stage="agreed", changed_files=["a.py"]), "Done, all finished.")
         self.assertEqual(out["decision"], "block")
         self.assertIn("Final review", out["reason"])
 
     def test_question_to_developer_is_a_valid_pause(self):
         msg = "Added the model.\n\nNext there are two options for error handling. Which one do you pick and why?"
-        self.assertIsNone(self.stop(g.SessionState(stage="agreed", changed_files=["a.py"]), msg))
+        self.assertIsNone(self.stop(gated_state(stage="agreed", changed_files=["a.py"]), msg))
 
     def test_retry_is_never_blocked_twice(self):
-        self.assertIsNone(self.stop(g.SessionState(stage="agreed", changed_files=["a.py"]), "Done.", active=True))
+        self.assertIsNone(self.stop(gated_state(stage="agreed", changed_files=["a.py"]), "Done.", active=True))
 
     def test_review_without_verification_is_blocked(self):
-        state = g.SessionState(stage="agreed", changed_files=["a.py"])
+        state = gated_state(stage="agreed", changed_files=["a.py"])
         out = self.stop(state, "## Final review\nPagination is done.")
         self.assertEqual(out["decision"], "block")
         self.assertIn("Verification", out["reason"])
         self.assertEqual(state.stage, "agreed")
 
     def test_complete_review_closes_unit(self):
-        state = g.SessionState(stage="skipped", changed_files=["a.py"])
+        state = gated_state(stage="skipped", changed_files=["a.py"])
         out = self.stop(state, self.REVIEW)
         self.assertNotIn("decision", out)
         self.assertEqual((state.stage, state.units_closed), ("discussing", 1))
@@ -249,7 +255,7 @@ class StopCheck(GateTestCase):
                        "## Итоговый обзор\n### Объяснение по файлам\n#### a.py\n-\n### Проверка\n-",
                        "## Підсумковий розбір\n### Пояснення по файлах\n#### a.py\n-\n### Перевірка\n-"):
             with self.subTest(review=review):
-                state = g.SessionState(stage="agreed", changed_files=["a.py"])
+                state = gated_state(stage="agreed", changed_files=["a.py"])
                 self.stop(state, review)
                 self.assertEqual(state.stage, "discussing")
 
@@ -264,7 +270,7 @@ class ExplanationByFile(GateTestCase):
         super().setUp()
         self.a, self.b = str(self.project / "a.py"), str(self.project / "pkg" / "b.py")
         self.transcript = Path(self._tmp.name) / "transcript.jsonl"
-        self.state = g.SessionState(stage="agreed", changed_files=[self.a, self.b],
+        self.state = gated_state(stage="agreed", changed_files=[self.a, self.b],
                                     change_anchors={self.a: "edit_a", self.b: "edit_b"})
 
     def write_transcript(self, *responses):
@@ -319,7 +325,7 @@ class ExplanationByFile(GateTestCase):
                       "- **`a.py`**: is_valid() returns a bool instead of raising.\n"
                       "- `pkg/*/b.py`: the caller now checks the returned flag."):
             with self.subTest(files=files):
-                self.state = g.SessionState(stage="agreed", changed_files=[self.a, self.b])
+                self.state = gated_state(stage="agreed", changed_files=[self.a, self.b])
                 self.assertNotIn("decision", self.stop(self.REVIEW.replace("Done.", files)))
                 self.assertEqual(self.state.stage, "discussing")
 
@@ -359,7 +365,7 @@ class PlanMode(GateTestCase):
     def setUp(self):
         super().setUp()
         self.a = str(self.project / "a.py")
-        self.state = g.SessionState()
+        self.state = gated_state()
 
     def tool(self, phase, tool, call_id="", **tool_input):
         event = {"tool_name": tool, "tool_input": tool_input, "tool_use_id": call_id, "cwd": str(self.project)}
@@ -467,18 +473,18 @@ class GitGate(GateTestCase):
             for cmd in ("git commit -m x", "git push", "git -C repo merge dev", "git rebase main",
                         "git reset --hard HEAD~1", "git tag v1", "sudo git cherry-pick abc"):
                 with self.subTest(stage=stage, cmd=cmd):
-                    reason = self.assertDenied(g.SessionState(stage=stage), cmd)
+                    reason = self.assertDenied(gated_state(stage=stage), cmd)
                     self.assertIn("/collab:commit", reason)
-        self.assertDenied(g.SessionState(stage="agreed"), "git commit -m x", tool="PowerShell")
-        self.assertIsNone(self.run_git(g.SessionState(stage="off"), "git commit -m x && git push --force"))
+        self.assertDenied(gated_state(stage="agreed"), "git commit -m x", tool="PowerShell")
+        self.assertIsNone(self.run_git(gated_state(stage="off"), "git commit -m x && git push --force"))
 
     def test_reading_git_needs_no_permission(self):
         for cmd in ("git status", "git log --oneline -5", "git diff HEAD", "git tag", "git tag -l 'v*'", "git add a.py"):
             with self.subTest(cmd=cmd):
-                self.assertIsNone(self.run_git(g.SessionState(stage="agreed"), cmd))
+                self.assertIsNone(self.run_git(gated_state(stage="agreed"), cmd))
 
     def test_commit_permission_after_the_review_allows_staging_and_one_commit(self):
-        state = g.SessionState()  # the review closed the unit: discussing
+        state = gated_state()  # the review closed the unit: discussing
         self.command(state, "collab:commit", "after review")
         self.assertDenied(state, "git commit --amend -m x")
         self.assertDenied(state, "git add a.py && git commit -m x && git push")
@@ -488,7 +494,7 @@ class GitGate(GateTestCase):
         self.assertDenied(state, "git commit -m again")
 
     def test_push_goes_to_the_current_branch_by_default(self):
-        state = g.SessionState(stage="agreed")
+        state = gated_state(stage="agreed")
         self.command(state, "collab:push")
         for cmd in ("git push origin main", "git push --force", "git push origin +HEAD", "git push origin :old"):
             with self.subTest(cmd=cmd):
@@ -498,14 +504,14 @@ class GitGate(GateTestCase):
         self.assertIsNone(self.run_git(state, "git push"))
 
     def test_push_to_a_named_branch(self):
-        state = g.SessionState(stage="agreed")
+        state = gated_state(stage="agreed")
         self.command(state, "collab:push", "feature-x")
         self.assertDenied(state, "git push origin main")
         self.assertDenied(state, "git push")
         self.assertIsNone(self.run_git(state, "git push origin HEAD:feature-x"))
 
     def test_collab_git_allows_one_call_of_that_action_with_any_flags(self):
-        state = g.SessionState(stage="agreed")
+        state = gated_state(stage="agreed")
         self.command(state, "collab:git", "git commit --amend fix the message typo")
         self.assertDenied(state, "git rebase main")
         self.assertIsNone(self.run_git(state, "git commit --amend -m 'Fixed'"))
@@ -514,13 +520,13 @@ class GitGate(GateTestCase):
 
     def test_collab_git_rejects_ungated_or_missing_actions_and_off(self):
         for args in ("status", ""):
-            out, _ = self.command(g.SessionState(stage="agreed"), "collab:git", args)
+            out, _ = self.command(gated_state(stage="agreed"), "collab:git", args)
             self.assertEqual(out["decision"], "block")
-        out, _ = self.command(g.SessionState(stage="off"), "collab:commit")
+        out, _ = self.command(gated_state(stage="off"), "collab:commit")
         self.assertEqual(out["decision"], "block")
 
     def test_unused_permission_expires_on_the_next_message(self):
-        state = g.SessionState(stage="agreed")
+        state = gated_state(stage="agreed")
         self.command(state, "collab:commit")
         g.decide_user_prompt({"prompt": "/collab:status"}, state, self.env)
         self.assertTrue(state.git_grant)
@@ -540,7 +546,7 @@ class ReportedCases(GateTestCase):
         return g.decide_stop({"last_assistant_message": message, "stop_hook_active": active}, state, self.env)
 
     def agreed(self):
-        state = g.SessionState()
+        state = gated_state()
         self.command(state, "collab:agree", self.AGREEMENT)
         g.decide_post_tool_use({"tool_name": "Edit", "tool_input": {"file_path": str(self.project / "a.py")},
                                 "tool_use_id": "e1"}, state, self.env)
@@ -571,7 +577,7 @@ class ReportedCases(GateTestCase):
         hint = self.pre(state, "Edit", file_path=str(self.project / "b.py"))["systemMessage"]
         self.assertIn("/collab:resume", hint)
         self.assertIn(self.AGREEMENT, hint)
-        self.assertNotIn("/collab:resume", self.pre(g.SessionState(), "Edit", file_path=str(self.project / "b.py"))["systemMessage"])
+        self.assertNotIn("/collab:resume", self.pre(gated_state(), "Edit", file_path=str(self.project / "b.py"))["systemMessage"])
 
     def test_resume_after_done_and_its_refusals(self):
         state = self.agreed()
@@ -580,13 +586,13 @@ class ReportedCases(GateTestCase):
         self.assertEqual(state.stage, "agreed")
         out, _ = self.command(state, "collab:resume")  # already open
         self.assertEqual(out["decision"], "block")
-        out, _ = self.command(g.SessionState(), "collab:resume")  # nothing was closed
+        out, _ = self.command(gated_state(), "collab:resume")  # nothing was closed
         self.assertEqual(out["decision"], "block")
-        out, _ = self.command(g.SessionState(stage="off"), "collab:resume")
+        out, _ = self.command(gated_state(stage="off"), "collab:resume")
         self.assertEqual(out["decision"], "block")
 
     def test_skipped_unit_resumes_as_skipped(self):
-        state = g.SessionState()
+        state = gated_state()
         self.command(state, "collab:skip")
         state.close_unit()
         self.command(state, "collab:resume")
@@ -609,20 +615,20 @@ class ReportedCases(GateTestCase):
 
     # 3. agreement needs the developer's command, and the developer is told so
     def test_a_yes_in_chat_does_not_open_writes(self):
-        state = g.SessionState()
+        state = gated_state()
         g.decide_user_prompt({"prompt": "так, давай"}, state, self.env)
         self.assertEqual(self.decision(self.pre(state, "Edit", file_path=str(self.project / "a.py"))), "deny")
 
     def test_blocked_write_tells_the_developer_which_command_to_type(self):
         for tool, kwargs in (("Edit", {"file_path": str(self.project / "a.py")}), ("Bash", {"command": "rm a.py"})):
             with self.subTest(tool=tool):
-                out = self.pre(g.SessionState(), tool, **kwargs)
+                out = self.pre(gated_state(), tool, **kwargs)
                 self.assertIn("/collab:agree", out["systemMessage"])
-        paused = g.SessionState(stage="agreed", planned=True, paused=True)
+        paused = gated_state(stage="agreed", planned=True, paused=True)
         self.assertIn("reply to Claude", self.pre(paused, "Edit", file_path=str(self.project / "a.py"))["systemMessage"])
-        self.assertIn("/collab:commit", self.pre(g.SessionState(stage="agreed"), "Bash", command="git commit -m x")["systemMessage"])
+        self.assertIn("/collab:commit", self.pre(gated_state(stage="agreed"), "Bash", command="git commit -m x")["systemMessage"])
         # the plugin's own state files: no hint, nothing for the developer to type
-        self.assertNotIn("systemMessage", self.pre(g.SessionState(), "Write", file_path=str(self.env.data_dir / "s.json")))
+        self.assertNotIn("systemMessage", self.pre(gated_state(), "Write", file_path=str(self.env.data_dir / "s.json")))
 
 
 class ProjectMap(GateTestCase):
@@ -633,10 +639,10 @@ class ProjectMap(GateTestCase):
         self.path = str(self.project / ".collab" / "project-map.md")
 
     def test_map_is_writable_in_every_stage_and_not_tracked(self):
-        for state in (g.SessionState(), g.SessionState(stage="agreed", planned=True, paused=True)):
+        for state in (gated_state(), gated_state(stage="agreed", planned=True, paused=True)):
             with self.subTest(stage=state.stage):
                 self.assertIsNone(self.pre(state, "Write", file_path=self.path))
-        state = g.SessionState(stage="agreed")
+        state = gated_state(stage="agreed")
         out = g.decide_post_tool_use({"tool_name": "Write", "tool_input": {"file_path": self.path}}, state, self.env)
         self.assertIsNone(out)
         self.assertEqual(state.changes, 0)  # no "explain this file", no review demanded for it
@@ -649,7 +655,7 @@ class ProjectMap(GateTestCase):
         self.assertIn("/.collab/", exclude.splitlines())  # the whole folder, not the map alone
 
     def test_map_command_works_when_off(self):
-        out, journal = self.command(g.SessionState(stage="off"), "collab:map", "payments")
+        out, journal = self.command(gated_state(stage="off"), "collab:map", "payments")
         self.assertNotIn("decision", out)
         self.assertEqual(journal, [("map", "payments")])
 
@@ -676,7 +682,7 @@ class CollabFolder(GateTestCase):
 
     def states(self):
         for name, kwargs in self.STATES.items():
-            yield name, g.SessionState(**kwargs)
+            yield name, gated_state(**kwargs)
 
     def test_any_file_is_writable_in_every_stage(self):
         for rel in ("analysis.md", "deep/nested/flows.mmd", "data.json", "diagram.html", "existing.md"):
@@ -723,20 +729,20 @@ class CollabFolder(GateTestCase):
                 "cd src && rm .collab/a.md", "git ls-files | xargs rm .collab/a.md", "mkdir tasks", "rm"):
             for name in ("discussing", "paused"):
                 with self.subTest(command=command, stage=name):
-                    self.assertEqual(self.decision(self.shell(g.SessionState(**self.STATES[name]), command)), "deny")
+                    self.assertEqual(self.decision(self.shell(gated_state(**self.STATES[name]), command)), "deny")
 
     def test_code_next_to_it_is_still_gated(self):
         code = str(self.project / "src" / "app.py")
-        self.assertEqual(self.decision(self.pre(g.SessionState(), "Write", file_path=code)), "deny")
+        self.assertEqual(self.decision(self.pre(gated_state(), "Write", file_path=code)), "deny")
         event = {"tool_name": "Bash", "tool_input": {"command": "echo x > .collab/a.txt && echo y > src/app.py"},
                  "cwd": str(self.project)}
-        self.assertEqual(self.decision(g.decide_pre_tool_use(event, g.SessionState(stage="agreed"), self.env)), "deny")
+        self.assertEqual(self.decision(g.decide_pre_tool_use(event, gated_state(stage="agreed"), self.env)), "deny")
         for command in ("git log | tee src/app.py", "git log | tee .collab/a.txt src/app.py"):
             with self.subTest(command=command):
-                self.assertEqual(self.decision(self.pre(g.SessionState(), "Bash", command=command)), "deny")
+                self.assertEqual(self.decision(self.pre(gated_state(), "Bash", command=command)), "deny")
         # a name that only starts like it
         lookalike = str(self.project / ".collab-old" / "a.md")
-        self.assertEqual(self.decision(self.pre(g.SessionState(), "Write", file_path=lookalike)), "deny")
+        self.assertEqual(self.decision(self.pre(gated_state(), "Write", file_path=lookalike)), "deny")
 
     def test_reviewer_notes_stay_closed(self):
         path = str(self.project / ".collab" / "reviewer-notes.md")
@@ -750,16 +756,16 @@ class CollabFolder(GateTestCase):
         (self.project / ".collab").mkdir()
         (self.project / ".collab" / "src").symlink_to(self.project / "src")
         through_link = str(self.project / ".collab" / "src" / "app.py")
-        self.assertEqual(self.decision(self.pre(g.SessionState(), "Write", file_path=through_link)), "deny")
+        self.assertEqual(self.decision(self.pre(gated_state(), "Write", file_path=through_link)), "deny")
         (self.project / ".collab").rename(self.project / "old-collab")
         (self.project / ".collab").symlink_to(self.project / "src")  # the folder itself points at the code
-        self.assertEqual(self.decision(self.pre(g.SessionState(), "Write",
+        self.assertEqual(self.decision(self.pre(gated_state(), "Write",
                                                 file_path=str(self.project / ".collab" / "app.py"))), "deny")
 
     def test_writes_are_not_tracked_and_the_folder_leaves_git(self):
         subprocess.run(["git", "init", "-q", str(self.project)], check=True)
         path = str(self.project / ".collab" / "report.md")
-        state = g.SessionState(stage="agreed")
+        state = gated_state(stage="agreed")
         out = g.decide_post_tool_use({"tool_name": "Write", "tool_input": {"file_path": path}}, state, self.env)
         self.assertIsNone(out)  # no "explain this file"
         self.assertEqual(state.changed_files, [])  # and the final review does not ask about it
@@ -779,7 +785,7 @@ class ReviewerNotes(GateTestCase):
         return g.run("user-prompt-expansion", event, self.env)
 
     def test_note_needs_text(self):
-        out, journal = self.command(g.SessionState(), "collab:note", "")
+        out, journal = self.command(gated_state(), "collab:note", "")
         self.assertEqual((out["decision"], journal), ("block", []))
 
     def test_note_is_written_word_for_word_and_excluded_from_git_once(self):
@@ -801,7 +807,7 @@ class ReviewerNotes(GateTestCase):
     def test_claude_can_read_but_not_change_the_notes(self):
         path = str(self.project / ".collab" / "reviewer-notes.md")
         for stage in ("discussing", "agreed", "off"):
-            state = g.SessionState(stage=stage)
+            state = gated_state(stage=stage)
             with self.subTest(stage=stage):
                 self.assertEqual(self.decision(self.pre(state, "Edit", file_path=path)), "deny")
                 self.assertEqual(self.decision(self.pre(state, "Write", file_path=path)), "deny")
@@ -848,21 +854,21 @@ class EditOnlyInOpenUnit(GateTestCase):
         for stage in ("agreed", "skipped"):
             for tool, cmd in self.CONTENT_WRITES:
                 with self.subTest(stage=stage, cmd=cmd):
-                    out = self.pre(g.SessionState(stage=stage), tool, cmd)
+                    out = self.pre(gated_state(stage=stage), tool, cmd)
                     self.assertEqual(self.decision(out), "deny")
                     self.assertIn("Edit", out["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_other_shell_commands_run(self):
         for tool, cmd in self.ALLOWED:
             with self.subTest(cmd=cmd):
-                self.assertIsNone(self.pre(g.SessionState(stage="agreed"), tool, cmd))
+                self.assertIsNone(self.pre(gated_state(stage="agreed"), tool, cmd))
 
     def test_absolute_path_into_the_project_is_caught(self):
-        out = self.pre(g.SessionState(stage="agreed"), "Bash", f"echo x > {self.project}/a.py")
+        out = self.pre(gated_state(stage="agreed"), "Bash", f"echo x > {self.project}/a.py")
         self.assertEqual(self.decision(out), "deny")
 
     def test_off_stage_is_not_checked(self):
-        self.assertIsNone(self.pre(g.SessionState(stage="off"), "Bash", "echo x > a.py"))
+        self.assertIsNone(self.pre(gated_state(stage="off"), "Bash", "echo x > a.py"))
 
 
 class PostToolUseTracking(GateTestCase):
@@ -870,7 +876,7 @@ class PostToolUseTracking(GateTestCase):
         return g.decide_post_tool_use({"tool_name": tool, "tool_input": tool_input}, state, self.env)
 
     def test_first_change_of_each_file_asks_for_explanation(self):
-        state = g.SessionState(stage="agreed")
+        state = gated_state(stage="agreed")
         out = self.post(state, "Write", file_path=str(self.project / "pkg" / "a.py"))
         self.assertEqual(out["decision"], "block")
         reminder = out["reason"]
@@ -882,12 +888,12 @@ class PostToolUseTracking(GateTestCase):
 
     def test_reminder_follows_configured_modes(self):
         self.env.config = {**CONFIG, "explain_after_write_modes": ["learning"]}
-        state = g.SessionState(stage="agreed", mode="collaborative")
+        state = gated_state(stage="agreed", mode="collaborative")
         self.assertIsNone(self.post(state, "Write", file_path=str(self.project / "a.py")))
         self.assertEqual(len(state.changed_files), 1)
 
     def test_counts_changes_only_in_open_unit(self):
-        state = g.SessionState()
+        state = gated_state()
         self.post(state, "Write", file_path=str(self.project / "a.py"))
         self.assertEqual(state.changes, 0)
         state.stage = "agreed"
@@ -899,7 +905,7 @@ class PostToolUseTracking(GateTestCase):
         self.assertEqual((len(state.changed_files), state.bash_writes), (1, 1))
 
     def test_first_change_of_each_file_is_anchored(self):
-        state = g.SessionState(stage="agreed")
+        state = gated_state(stage="agreed")
         path = str(self.project / "a.py")
         for call_id in ("t1", "t2"):
             g.decide_post_tool_use({"tool_name": "Edit", "tool_input": {"file_path": path}, "tool_use_id": call_id},
@@ -916,14 +922,14 @@ class SessionLifecycle(GateTestCase):
         self.assertEqual((state.mode, state.stage), ("learning", "discussing"))
         self.assertIn("Mode: Learning", out["hookSpecificOutput"]["additionalContext"])
 
-        saved = g.SessionState(mode="review", stage="agreed", agreement="x")
+        saved = gated_state(mode="review", stage="agreed", agreement="x")
         _, state = g.decide_session_start({"source": "compact"}, saved, self.env)
         self.assertIs(state, saved)
         _, state = g.decide_session_start({"source": "clear"}, saved, self.env)
         self.assertEqual(state.stage, "discussing")
 
     def test_status_is_injected_except_for_collab_commands(self):
-        state = g.SessionState()
+        state = gated_state()
         out = g.decide_user_prompt({"prompt": "add pagination"}, state, self.env)
         self.assertIn("stage=discussing", out["hookSpecificOutput"]["additionalContext"])
         self.assertIsNone(g.decide_user_prompt({"prompt": "/collab:agree x"}, state, self.env))
@@ -950,7 +956,7 @@ class SessionLifecycle(GateTestCase):
 class BeforeChanges(GateTestCase):
     def test_works_in_every_stage_and_keeps_it(self):
         for stage in ("discussing", "agreed", "off"):
-            state = g.SessionState(stage=stage)
+            state = gated_state(stage=stage)
             with self.subTest(stage=stage):
                 out, journal = self.command(state, "collab:before-changes")
                 self.assertIn("do not change project files", out["hookSpecificOutput"]["additionalContext"])
@@ -995,7 +1001,7 @@ class BranchCheck(GateTestCase):
         git("-C", str(self.other), "push", "-q")
 
     def prompt(self, text="go on", stage="discussing"):
-        state = g.load_state(self.env, "s") or g.SessionState()
+        state = g.load_state(self.env, "s") or gated_state()
         state.stage = stage
         g.save_state(self.env, "s", state)
         out = g.run("user-prompt-submit", {"session_id": "s", "prompt": text}, self.env)
@@ -1144,7 +1150,7 @@ class NotTheDeveloper(GateTestCase):
     NOTIFICATION = "<task-notification>\n<task-id>bt9qffebp</task-id>\n<status>completed</status>\n</task-notification>"
 
     def test_a_task_notification_is_not_the_developers_reply(self):
-        state = g.SessionState(stage="agreed", agreement="x", planned=True, paused=True,
+        state = gated_state(stage="agreed", agreement="x", planned=True, paused=True,
                                git_grant={"action": "commit"}, branch_pending="abc123")
         for prompt in (self.NOTIFICATION, "  <agent-message from=\"a1\">report</agent-message>"):
             out = g.decide_user_prompt({"prompt": prompt}, state, self.env)
@@ -1158,12 +1164,135 @@ class NotTheDeveloper(GateTestCase):
         self.assertEqual((state.paused, state.git_grant), (False, {}))
 
     def test_stop_waits_for_background_work_instead_of_asking_for_a_review(self):
-        state = g.SessionState(stage="agreed", agreement="x", changed_files=["a.py"])
+        state = gated_state(stage="agreed", agreement="x", changed_files=["a.py"])
         event = {"last_assistant_message": "The reviewer agent is running.", "stop_hook_active": False}
         running = [{"id": "t1", "type": "subagent", "status": "running", "agent_type": "collab:reviewer"}]
         self.assertIsNone(g.decide_stop({**event, "background_tasks": running}, state, self.env))
         self.assertEqual(g.decide_stop({**event, "background_tasks": []}, state, self.env)["decision"], "block")
 
+
+
+class ExplanationMode(GateTestCase):
+    """/collab:mode explanation: nothing is blocked; Stop only checks that the turn's changed files are explained."""
+
+    EXPLAIN_A = "In a.py I moved the email check into is_valid(): it returns a bool instead of raising. " * 3
+
+    def setUp(self):
+        super().setUp()
+        self.state = gated_state(mode="explanation")
+        self.a = str(self.project / "a.py")
+        self.transcript = Path(self._tmp.name) / "transcript.jsonl"
+
+    def edit(self, path, tool_use_id):
+        return g.decide_post_tool_use({"tool_name": "Edit", "tool_input": {"file_path": path},
+                                       "tool_use_id": tool_use_id}, self.state, self.env)
+
+    def stop(self, message, active=False):
+        event = {"last_assistant_message": message, "stop_hook_active": active, "transcript_path": str(self.transcript)}
+        return g.decide_stop(event, self.state, self.env)
+
+    def write_transcript(self, *blocks):
+        content = [{"type": "tool_use", "id": b[1], "name": "Edit", "input": {}} if isinstance(b, tuple)
+                   else {"type": "text", "text": b} for b in blocks]
+        self.transcript.write_text(json.dumps({"type": "assistant", "message": {"content": content}}) + "\n")
+
+    def test_switching_in_opens_everything_from_any_stage(self):
+        for stage in ("discussing", "agreed", "off"):
+            state = gated_state(stage=stage, agreement="old", paused=True, planned=True)
+            out, journal = self.command(state, "collab:mode", "explanation")
+            self.assertEqual((state.mode, state.stage, state.agreement, state.paused), ("explanation", "discussing", "", False))
+            self.assertIn("Mode: Explanation", out["hookSpecificOutput"]["additionalContext"])
+            self.assertIn("nothing is blocked", g.status_line(state))
+            self.assertEqual(journal, [("mode", "explanation")])
+
+    def test_nothing_is_blocked(self):
+        self.state.branch_pending = "abc"
+        for tool, tool_input in (("Write", {"file_path": self.a}), ("Edit", {"file_path": self.a}),
+                                 ("Bash", {"command": "git commit -m x && git push --force origin main"}),
+                                 ("Bash", {"command": "sed -i 's/a/b/' a.py && echo x > b.py && rm -rf build"}),
+                                 ("TaskUpdate", {"status": "completed"})):
+            self.assertIsNone(self.pre(self.state, tool, **tool_input), (tool, tool_input))
+
+    def test_the_plugin_state_and_reviewer_notes_stay_protected(self):
+        self.assertEqual(self.decision(self.pre(self.state, "Write", file_path=str(self.env.data_dir / "sessions" / "x.json"))), "deny")
+        self.assertEqual(self.decision(self.pre(self.state, "Edit", file_path=str(g.notes_file(self.env)))), "deny")
+
+    def test_gate_commands_are_not_needed(self):
+        for name, args in (("agree", "offset pagination with limit and offset because small"), ("plan", "a b c d e f"),
+                           ("skip", ""), ("resume", ""), ("done", ""), ("commit", ""), ("push", ""), ("git", "rebase main")):
+            out, journal = self.command(self.state, f"collab:{name}", args)
+            self.assertEqual(out["decision"], "block", name)
+            self.assertIn("explanation mode", out["reason"])
+            self.assertEqual((journal, self.state.stage, self.state.git_grant), ([], "discussing", {}))
+        out, _ = self.command(self.state, "collab:status")
+        self.assertIn("mode=explanation", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_switching_out_starts_a_discussion_and_off_turns_explanations_off(self):
+        self.edit(self.a, "t1")
+        self.command(self.state, "collab:mode", "collaborative")
+        self.assertEqual((self.state.stage, self.state.changed_files), ("discussing", []))
+        self.assertEqual(self.decision(self.pre(self.state, "Write", file_path=self.a)), "deny")
+        state = gated_state(mode="explanation")
+        self.command(state, "collab:off")
+        self.assertFalse(g.explaining(state))
+        self.assertIsNone(g.decide_post_tool_use({"tool_name": "Edit", "tool_input": {"file_path": self.a}}, state, self.env))
+        self.command(state, "collab:on")
+        self.assertTrue(g.explaining(state))
+
+    def test_first_change_of_a_file_asks_for_its_explanation(self):
+        self.assertEqual(self.edit(self.a, "t1")["decision"], "block")
+        self.assertIsNone(self.edit(self.a, "t2"))
+        self.assertIsNone(self.edit(str(self.project / ".collab" / "notes.md"), "t3"))
+        self.assertEqual(self.state.changed_files, [self.a])
+
+    def test_stop_without_changes_passes(self):
+        self.assertIsNone(self.stop("Here is the answer."))
+
+    def test_stop_sends_back_once_for_an_unexplained_file_only(self):
+        b = str(self.project / "b.py")
+        self.edit(self.a, "edit_a")
+        self.edit(b, "edit_b")
+        self.write_transcript(("tool", "edit_a"), self.EXPLAIN_A, ("tool", "edit_b"))
+        out = self.stop("Done: both files updated.")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("b.py", out["reason"])
+        self.assertNotIn("a.py", out["reason"])
+        self.assertNotIn("Final review", out["reason"])
+        self.assertIsNone(self.stop("#### b.py\nshort", active=True))  # asked once
+        self.assertEqual(self.state.changed_files, [])
+        self.assertEqual(self.state.units_closed, 0)
+
+    def test_an_explanation_in_the_last_reply_counts_and_no_review_is_asked(self):
+        self.edit(self.a, "edit_a")
+        self.assertIsNone(self.stop("- a.py: the email check moved into is_valid(), which returns a bool."))
+
+    def test_each_developer_message_starts_a_fresh_set(self):
+        self.edit(self.a, "edit_a")
+        g.decide_user_prompt({"prompt": "<task-notification>done</task-notification>"}, self.state, self.env)
+        self.assertEqual(self.state.changed_files, [self.a])  # not the developer: the turn goes on
+        out = g.decide_user_prompt({"prompt": "now the tests"}, self.state, self.env)
+        self.assertEqual(self.state.changed_files, [])
+        self.assertIn("mode=explanation", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_no_branch_check(self):
+        with mock.patch.object(g, "current_branch") as branch:
+            self.assertEqual(g.check_branch({"prompt": "/collab:agree x"}, self.state, self.env), ("", ""))
+            branch.assert_not_called()
+
+    def test_explanation_is_the_default(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            env = g.env_from_os({"cwd": str(self.project)})
+        self.assertEqual(env.default_mode, "explanation")
+        _, state = g.decide_session_start({"source": "startup"}, None, env)
+        self.assertTrue(g.explaining(state))
+        self.assertIsNone(g.decide_pre_tool_use({"tool_name": "Write", "tool_input": {"file_path": self.a}}, state, env))
+
+    def test_default_mode_from_config(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_PLUGIN_OPTION_DEFAULT_MODE": "explanation"}):
+            env = g.env_from_os({"cwd": str(self.project)})
+        out, state = g.decide_session_start({"source": "startup"}, None, env)
+        self.assertTrue(g.explaining(state))
+        self.assertIn("Mode: Explanation", out["hookSpecificOutput"]["additionalContext"])
 
 class AuditFixes(GateTestCase):
     def test_a_script_handed_to_another_shell_is_parsed_too(self):
@@ -1194,10 +1323,10 @@ class AuditFixes(GateTestCase):
     def test_project_path_in_another_case_is_still_the_project(self):
         target = str(self.project / "app.py")
         swapped = target.replace("project", "PROJECT")
-        self.assertEqual(self.decision(self.pre(g.SessionState(), "Write", file_path=swapped)), "deny")
+        self.assertEqual(self.decision(self.pre(gated_state(), "Write", file_path=swapped)), "deny")
 
     def test_parallel_hooks_do_not_share_a_tmp_file(self):
-        g.save_state(self.env, "s", g.SessionState(stage="agreed"))
+        g.save_state(self.env, "s", gated_state(stage="agreed"))
         self.assertEqual([p.name for p in g.state_path(self.env, "s").parent.iterdir()], [g.state_path(self.env, "s").name])
         self.assertEqual(g.load_state(self.env, "s").stage, "agreed")
 
@@ -1214,7 +1343,7 @@ class Reports(GateTestCase):
         return self.decision(g.decide_pre_tool_use(event, state, self.env))
 
     def test_new_report_is_writable_while_discussing_and_stays_editable(self):
-        state = g.SessionState()
+        state = gated_state()
         decision, event = self.write(state, "docs/review-report.md")
         self.assertIsNone(decision)
         (self.project / "docs").mkdir()
@@ -1229,29 +1358,29 @@ class Reports(GateTestCase):
         for name in ("app.py", "README.md", "CLAUDE.md", "skills/x/SKILL.md", ".claude/commands/go.md",
                      ".github/notes.md", "requirements.txt", "report.py", "page.html"):
             with self.subTest(name=name):
-                self.assertEqual(self.write(g.SessionState(), name)[0], "deny")
+                self.assertEqual(self.write(gated_state(), name)[0], "deny")
 
     def test_a_document_created_in_an_open_unit_is_part_of_the_unit(self):
-        state = g.SessionState(stage="agreed", agreement="x")
+        state = gated_state(stage="agreed", agreement="x")
         decision, event = self.write(state, "docs/usage.md")
         self.assertIsNone(decision)
         g.decide_post_tool_use(event, state, self.env)
         self.assertEqual((state.documents, len(state.changed_files)), ([], 1))
 
     def test_command_output_can_be_saved_into_a_new_report(self):
-        state = g.SessionState()
+        state = gated_state()
         self.assertIsNone(self.bash(state, "python3 -m pytest -q > test-report.txt 2>&1"))
         self.assertIsNone(self.bash(state, "git log --oneline >> test-report.txt"))
         (self.project / "notes.txt").write_text("old\n", encoding="utf-8")
         for cmd in ("pytest > notes.txt", "pytest > out.py", "echo x > report.md && rm app.py", "pytest > ../outside.txt"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(self.bash(g.SessionState(), cmd), "deny")
+                self.assertEqual(self.bash(gated_state(), cmd), "deny")
 
     def test_can_be_switched_off_and_is_remembered_across_hook_calls(self):
         env = g.Env(data_dir=self.env.data_dir, project_dir=self.project,
                     config={**CONFIG, "documents": {"enabled": False}})
         event = {"tool_name": "Write", "tool_input": {"file_path": str(self.project / "report.md")}}
-        self.assertEqual(self.decision(g.decide_pre_tool_use(event, g.SessionState(), env)), "deny")
+        self.assertEqual(self.decision(g.decide_pre_tool_use(event, gated_state(), env)), "deny")
         g.run("session-start", {"session_id": "s", "source": "startup"}, self.env)
         self.assertIsNone(g.run("pre-tool-use", {"session_id": "s", **event}, self.env))
         self.assertEqual(g.load_state(self.env, "s").documents, [str(self.project / "report.md")])
@@ -1305,7 +1434,7 @@ class TaskTools(GateTestCase):
         self.assertNotIn("systemMessage", second)
 
     def test_plan_command_covers_a_session_without_task_tools(self):
-        out, _ = self.command(g.SessionState(), "collab:plan", "split the settings into a dataclass and pass it explicitly")
+        out, _ = self.command(gated_state(), "collab:plan", "split the settings into a dataclass and pass it explicitly")
         self.assertIn("no task tools", out["hookSpecificOutput"]["additionalContext"])
 
 

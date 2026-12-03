@@ -10,7 +10,7 @@
     {
       "name": "collab",
       "source": "./plugins/collab",
-      "description": "Mandatory collaborative-development workflow: developer's approach first, reasoning analysis, alternatives, agreed implementation with explanations, final technical review"
+      "description": "Claude explains every change it makes, file by file (default); on demand, the full collaborative-development workflow: developer's approach first, reasoning analysis, alternatives, agreed implementation with explanations, final technical review"
     }
   ]
 }

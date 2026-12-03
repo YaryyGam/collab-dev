@@ -21,8 +21,11 @@ from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
-MODES = ("learning", "collaborative", "review")
-DEFAULT_MODE = "collaborative"
+MODES = ("learning", "collaborative", "review", "explanation")
+DEFAULT_MODE = "explanation"
+# The relaxed mode: no gate at all (no agreement, no git permission, no edit-only rule, no plan pauses, no branch
+# block). Claude just works and explains every file it changes; Stop checks only that.
+EXPLANATION = "explanation"
 # Stages in which Claude may write and the unit must end with a final review.
 OPEN_STAGES = ("agreed", "skipped")
 # Tools that run shell commands; PowerShell is Claude Code's alternative shell on Windows.
@@ -365,7 +368,19 @@ def append_journal(env: Env, session_id: str, event: str, detail: str = "") -> N
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
+def explaining(state: SessionState) -> bool:
+    """The explanation mode is on: nothing is blocked, every change is explained."""
+    return state.mode == EXPLANATION and state.stage != "off"
+
+
 def status_line(state: SessionState) -> str:
+    if explaining(state):
+        return (
+            f"[collab] mode={EXPLANATION}: nothing is blocked (no agreement, no git permission, no plan pauses, "
+            "shell writes allowed). Do the work the developer asks for straight away, without the discussion stages "
+            "and without a final review, and explain every file you change in your replies as you go: what changed, "
+            "how it works and why it was done this way."
+        )
     if state.stage == "off":
         return (
             f"[collab] mode={state.mode} stage=off: the developer turned the plugin off for the rest of "
@@ -854,7 +869,7 @@ def check_branch(event: dict, state: SessionState, env: Env) -> tuple[str, str]:
     if state.branch_pending:  # this message is the developer's reply: they know about those commits now
         state.branch_seen, state.branch_pending = state.branch_pending, ""
     cfg = env.config.get("branch_check") or {}
-    if not cfg.get("enabled", True) or state.stage == "off":
+    if not cfg.get("enabled", True) or state.stage == "off" or explaining(state):
         return "", ""
     branch = current_branch(env)
     if branch is None:
@@ -986,6 +1001,9 @@ def decide_user_prompt(event: dict, state: SessionState, env: Env) -> dict | Non
     if not from_developer(event, env):  # the pause, a git permission and a branch question wait for the developer
         return _context("UserPromptSubmit", status_line(state))
     state.git_grant = {}  # an unused git permission does not outlive the turn it was given for
+    if explaining(state):  # each developer message starts a fresh set of changes to explain
+        state.changed_files, state.change_anchors = [], {}
+        return _context("UserPromptSubmit", status_line(state))
     if state.paused and state.stage in OPEN_STAGES:
         # any reply lifts the pause; whether it means "go on" or "fix this" is Claude's call
         state.paused = False
@@ -1001,6 +1019,9 @@ def decide_command(event: dict, state: SessionState, env: Env) -> tuple[dict | N
         return None, []
     args = (event.get("command_args") or "").strip()
     min_words = env.config.get("min_agree_words", 6)
+
+    if explaining(state) and name in EXPLANATION_UNNEEDED:
+        return _block(EXPLANATION_UNNEEDED[name]), []
 
     if name in ("agree", "plan"):
         if state.stage == "off":
@@ -1100,6 +1121,10 @@ def decide_command(event: dict, state: SessionState, env: Env) -> tuple[dict | N
     if name == "mode":
         if args not in MODES:
             return _block(f"Mode: /collab:mode <{'|'.join(MODES)}>. Current: {state.mode}."), []
+        if (args == EXPLANATION) != explaining(state):
+            # into the explanation mode (from any stage, off included) or out of it: start from a clean slate,
+            # so neither an old agreement nor changes made without one carry over
+            state.open_unit("discussing")
         state.mode = args
         return _context("UserPromptExpansion", mode_rules(env, args) + "\n\n" + status_line(state)), [("mode", args)]
 
@@ -1108,6 +1133,20 @@ def decide_command(event: dict, state: SessionState, env: Env) -> tuple[dict | N
         return _context("UserPromptExpansion", info), []
 
     return None, []
+
+
+_TO_FULL = "switch to the full process first with /collab:mode collaborative (or learning, review)."
+EXPLANATION_UNNEEDED = {  # commands that only make sense with the gate on
+    "agree": "In the explanation mode nothing needs agreeing: just ask Claude. To agree on an approach, " + _TO_FULL,
+    "plan": "In the explanation mode there are no plan pauses: ask Claude for a plan in plain words. For a plan "
+            "that pauses after each stage, " + _TO_FULL,
+    "skip": "In the explanation mode there is no discussion to skip: just ask Claude.",
+    "resume": "In the explanation mode there are no units of work to reopen: just ask Claude to go on.",
+    "done": "In the explanation mode there are no units of work to close.",
+    "commit": "In the explanation mode git is not restricted: just ask Claude to commit.",
+    "push": "In the explanation mode git is not restricted: just ask Claude to push.",
+    "git": "In the explanation mode git is not restricted: just ask Claude.",
+}
 
 
 def _gate_hint(state: SessionState) -> str:
@@ -1136,6 +1175,8 @@ def decide_pre_tool_use(event: dict, state: SessionState, env: Env) -> dict | No
     # (any letter case: on macOS and Windows REVIEWER-NOTES.md is the same file)
     if tool in SHELL_TOOLS and NOTES_PATH.name in command.lower() and shell_write_reason(tool, command, env.config):
         return _deny(NOTES_PROTECT_MESSAGE)
+    if explaining(state):  # the only rules left are the two above: the plugin's state and the reviewer notes
+        return None
     cwd = Path(event.get("cwd") or env.project_dir)
     # .collab/ (the project map, analysis, reports) is Claude's folder, not code: writable in every stage,
     # also on a plan pause and while the branch question is open
@@ -1261,6 +1302,8 @@ def decide_post_tool_use(event: dict, state: SessionState, env: Env) -> dict | N
     if state.git_grant and tool in SHELL_TOOLS and any(
             _grant_allows(state.git_grant, sub, args) for sub, args in _git_calls(tool, tool_input.get("command") or "", env)):
         state.git_grant = {}  # one permission, one git call — in any stage
+    if explaining(state):
+        return _track_explained_change(event, state, env)
     if state.stage not in OPEN_STAGES:
         return None
     if tool == "TaskUpdate" and state.planned and not state.paused and tool_input.get("status") == "completed":
@@ -1281,6 +1324,21 @@ def decide_post_tool_use(event: dict, state: SessionState, env: Env) -> dict | N
                 return {"decision": "block", "reason": _explain_reminder(path, env)}
     elif tool in SHELL_TOOLS and shell_write_reason(tool, tool_input.get("command") or "", env.config):
         state.bash_writes += 1
+    return None
+
+
+def _track_explained_change(event: dict, state: SessionState, env: Env) -> dict | None:
+    """Explanation mode: remember the project files changed since the developer's message (not .collab/), and
+    on the first change of each one ask for its explanation."""
+    tool, tool_input = event.get("tool_name", ""), event.get("tool_input") or {}
+    path, cwd = _tool_path(tool_input), Path(event.get("cwd") or env.project_dir)
+    if (tool not in env.config["write_tools"] or not path or not _is_inside(path, env.project_dir)
+            or in_collab_dir(path, cwd, env) or path in state.changed_files):
+        return None
+    state.changed_files.append(path)
+    state.change_anchors[path] = event.get("tool_use_id") or ""
+    if state.mode in env.config.get("explain_after_write_modes", MODES):
+        return {"decision": "block", "reason": _explain_reminder(path, env)}
     return None
 
 
@@ -1394,7 +1452,32 @@ def _stage_unexplained(event: dict, state: SessionState, env: Env, message: str)
     return missing
 
 
+def _stop_explaining(event: dict, state: SessionState, env: Env) -> dict | None:
+    """Explanation mode: the turn may end once every file it changed is explained, along the way or in this
+    last reply. Sends Claude back once, for the unexplained files only; nothing else is checked."""
+    message = event.get("last_assistant_message") or ""
+    missing = [] if event.get("stop_hook_active") else _files_missing_from_review(message, state.changed_files, env)
+    if missing:
+        events = _transcript_events(event.get("transcript_path") or "") or []
+        explained = _explained_along_the_way(events, {p: state.change_anchors.get(p, "") for p in missing}, "", env)
+        missing = [p for p in missing if p not in explained]
+    state.changed_files, state.change_anchors = [], {}  # asked once; the next turn starts a fresh set
+    if not missing:
+        return None
+    return _block(
+        f"collab (explanation mode): you changed these files without explaining them to the developer: "
+        f"{', '.join(_shown(p, env) for p in missing)}. Your thinking is not shown and code inside Write/Edit calls "
+        "does not count, so don't say they were explained earlier. Reply with an explanation of these files only, "
+        "a \"#### <file>\" heading for each: what changed and why, and for each new or changed function a card "
+        "following the \"Code explanation format\" (\"In plain words\" pseudocode for non-trivial logic). "
+        "A mechanical edit (import, rename) needs one sentence. No final review is needed.",
+        "Stop",
+    )
+
+
 def decide_stop(event: dict, state: SessionState, env: Env) -> dict | None:
+    if explaining(state):
+        return _stop_explaining(event, state, env)
     if state.stage not in OPEN_STAGES:
         return None
     message = event.get("last_assistant_message") or ""
