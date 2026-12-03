@@ -32,7 +32,7 @@ Open the code behind every finding that would add work to the plan, and follow t
 
 - **Tasks**: fold each finding into the task it belongs to by updating that task's `description` with `TaskUpdate` (do not change its status), or add a new task with `TaskCreate` where the finding is its own step (for example "update the frontend client and its types"). Task text stays in English.
 - **Plan in the conversation**: write the whole plan out again with the findings added in their place, not only the additions.
-- **Within the agreement?** If the work is already agreed (`/collab:agree`, `/collab:plan`) and an added item goes beyond what the agreement covers, mark it and ask the developer whether to include it in this unit. Small related items (a test, a config, a fixture) are part of it.
+- **Within the agreement?** (Not in the explanation mode, where there is no agreement: every added item simply goes into the plan.) If the work is already agreed (`/collab:agree`, `/collab:plan`) and an added item goes beyond what the agreement covers, mark it and ask the developer whether to include it in this unit. Small related items (a test, a config, a fixture) are part of it.
 
 ## 5. Report
 

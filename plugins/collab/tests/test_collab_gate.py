@@ -1218,14 +1218,40 @@ class ExplanationMode(GateTestCase):
         self.assertEqual(self.decision(self.pre(self.state, "Edit", file_path=str(g.notes_file(self.env)))), "deny")
 
     def test_gate_commands_are_not_needed(self):
-        for name, args in (("agree", "offset pagination with limit and offset because small"), ("plan", "a b c d e f"),
-                           ("skip", ""), ("resume", ""), ("done", ""), ("commit", ""), ("push", ""), ("git", "rebase main")):
+        for name, args in (("agree", "offset pagination with limit and offset because small"), ("skip", ""), ("resume", ""), ("done", ""), ("commit", ""), ("push", ""), ("git", "rebase main")):
             out, journal = self.command(self.state, f"collab:{name}", args)
             self.assertEqual(out["decision"], "block", name)
             self.assertIn("explanation mode", out["reason"])
             self.assertEqual((journal, self.state.stage, self.state.git_grant), ([], "discussing", {}))
         out, _ = self.command(self.state, "collab:status")
         self.assertIn("mode=explanation", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_plan_needs_no_restatement_and_never_pauses(self):
+        for args in ("", "add pagination"):
+            out, journal = self.command(self.state, "collab:plan", args)
+            context = out["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("no restatement is needed", context)
+            self.assertIn("mode=explanation", context)
+            self.assertEqual(journal, [("plan", args)])
+            self.assertEqual((self.state.stage, self.state.planned, self.state.paused), ("discussing", False, False))
+        self.assertIsNone(self.pre(self.state, "Write", file_path=self.a))
+        done = {"tool_name": "TaskUpdate", "tool_input": {"status": "completed"}}
+        self.assertIsNone(self.pre(self.state, "TaskUpdate", status="in_progress"))
+        self.assertIsNone(g.decide_post_tool_use(done, self.state, self.env))
+        self.assertFalse(self.state.paused)
+
+    def test_the_checks_work(self):
+        for name, args in (("explain", "how to cache"), ("map", ""), ("before-changes", ""), ("note", "no prod db yet"),
+                           ("status", "")):
+            out, _ = self.command(self.state, f"collab:{name}", args)
+            self.assertNotIn("decision", out, name)
+            self.assertIn("mode=explanation", out["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.command(self.state, "collab:review", "diff"), (None, []))  # no hook: the skill runs as is
+
+    def test_plan_is_still_gated_when_the_plugin_is_off(self):
+        self.command(self.state, "collab:off")
+        out, _ = self.command(self.state, "collab:plan", "")
+        self.assertEqual(out["decision"], "block")
 
     def test_switching_out_starts_a_discussion_and_off_turns_explanations_off(self):
         self.edit(self.a, "t1")

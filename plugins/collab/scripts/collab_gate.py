@@ -68,6 +68,11 @@ PAUSED_MESSAGE = (
     "collab: the plan is paused for the developer: changing files and starting or finishing a stage are blocked "
     "until they reply. Explain what was done in this stage and end your reply with a question whether to continue."
 )
+EXPLANATION_PLAN_MESSAGE = (
+    "The developer asked for a staged plan in the explanation mode: no restatement is needed and nothing is "
+    "blocked. Plan the task they named after the command, or else the task currently in the conversation, yourself; "
+    "follow \"In the explanation mode\" in the command's instructions."
+)
 RESUMED_MESSAGE = (
     "collab: the developer replied after a pause in the plan, so the pause is lifted. If the message means "
     "\"go on\", start the next stage (TaskUpdate → in_progress). If it is feedback or a question, deal with it "
@@ -1022,6 +1027,8 @@ def decide_command(event: dict, state: SessionState, env: Env) -> tuple[dict | N
 
     if explaining(state) and name in EXPLANATION_UNNEEDED:
         return _block(EXPLANATION_UNNEEDED[name]), []
+    if explaining(state) and name == "plan":  # no restatement, no hard pauses: Claude plans the task itself
+        return _context("UserPromptExpansion", EXPLANATION_PLAN_MESSAGE + "\n\n" + status_line(state)), [("plan", args)]
 
     if name in ("agree", "plan"):
         if state.stage == "off":
@@ -1138,8 +1145,6 @@ def decide_command(event: dict, state: SessionState, env: Env) -> tuple[dict | N
 _TO_FULL = "switch to the full process first with /collab:mode collaborative (or learning, review)."
 EXPLANATION_UNNEEDED = {  # commands that only make sense with the gate on
     "agree": "In the explanation mode nothing needs agreeing: just ask Claude. To agree on an approach, " + _TO_FULL,
-    "plan": "In the explanation mode there are no plan pauses: ask Claude for a plan in plain words. For a plan "
-            "that pauses after each stage, " + _TO_FULL,
     "skip": "In the explanation mode there is no discussion to skip: just ask Claude.",
     "resume": "In the explanation mode there are no units of work to reopen: just ask Claude to go on.",
     "done": "In the explanation mode there are no units of work to close.",
