@@ -1246,7 +1246,8 @@ class ExplanationMode(GateTestCase):
             out, _ = self.command(self.state, f"collab:{name}", args)
             self.assertNotIn("decision", out, name)
             self.assertIn("mode=explanation", out["hookSpecificOutput"]["additionalContext"])
-        self.assertEqual(self.command(self.state, "collab:review", "diff"), (None, []))  # no hook: the skill runs as is
+        for args in ("diff", "src/billing check the rounding"):  # no hook: the skill runs as is
+            self.assertEqual(self.command(self.state, "collab:review", args), (None, []))
 
     def test_plan_is_still_gated_when_the_plugin_is_off(self):
         self.command(self.state, "collab:off")
