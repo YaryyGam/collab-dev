@@ -1,7 +1,7 @@
 {
   "name": "collab",
   "displayName": "Collaborative Development",
-  "version": "0.15.0",
+  "version": "0.15.1",
   "description": "By default Claude works freely and explains every change it makes, file by file (explanation mode). For deep work, /collab:mode collaborative: Claude does not write code until the developer has proposed an approach, justified it, compared it with alternatives and confirmed it in their own words (/collab:agree), and ends every unit of work with a technical review.",
   "author": {
     "name": "Yaroslav Lytvyn"

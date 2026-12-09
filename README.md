@@ -163,7 +163,7 @@ All commands are invoked **by a human only**: Claude cannot run them itself (`di
 
 ## 🎚 Modes
 
-The default mode is **`explanation`** (see below). Change it in **`/config` → Collaborative Development → Default collaboration mode** (stored per developer); for a single session, use `/collab:mode`. The three modes in the table are the full process, for when you work with the plugin in depth.
+The default mode is **`explanation`** (see below). Change it in **`/config` → Collaborative Development → Default collaboration mode** (stored per developer); for a single session, use `/collab:mode`. A value saved there wins over the default: if you installed the plugin before 0.13.0, when the default was `collaborative`, that value may be saved (`pluginConfigs` → `collab@collab-dev` → `options.default_mode` in `~/.claude/settings.json`) and new sessions keep starting in `collaborative` until you change it. The three modes in the table are the full process, for when you work with the plugin in depth.
 
 | | 🎓 **Learning** | 🤝 **Collaborative** | 🔍 **Review** |
 |---|---|---|---|

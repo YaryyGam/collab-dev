@@ -1288,6 +1288,13 @@ def _explain_reminder(path: str, env: Env) -> str:
     )
 
 
+def _explain_context(path: str, env: Env) -> dict:
+    # Context, not "decision: block": Claude Code shows a blocking PostToolUse answer to the developer as
+    # "hook reported a problem", and a reminder is not one. The write is not undone either way; the Stop
+    # check is what makes sure each file ends up explained.
+    return _context("PostToolUse", _explain_reminder(path, env))
+
+
 def _stage_done_message(state: SessionState, env: Env) -> str:
     files = ", ".join(_shown(p, env) for p in state.stage_anchors)
     what = (f"explain each file changed in it ({files}): what changed and why, and a card for each new or changed "
@@ -1324,9 +1331,7 @@ def decide_post_tool_use(event: dict, state: SessionState, env: Env) -> dict | N
             state.changed_files.append(path)
             state.change_anchors[path] = event.get("tool_use_id") or ""
             if state.mode in env.config.get("explain_after_write_modes", MODES):
-                # "block" does not undo the write (it already happened): it attaches the reason to
-                # the tool result as hook feedback, which the model treats as something to act on.
-                return {"decision": "block", "reason": _explain_reminder(path, env)}
+                return _explain_context(path, env)
     elif tool in SHELL_TOOLS and shell_write_reason(tool, tool_input.get("command") or "", env.config):
         state.bash_writes += 1
     return None
@@ -1343,7 +1348,7 @@ def _track_explained_change(event: dict, state: SessionState, env: Env) -> dict 
     state.changed_files.append(path)
     state.change_anchors[path] = event.get("tool_use_id") or ""
     if state.mode in env.config.get("explain_after_write_modes", MODES):
-        return {"decision": "block", "reason": _explain_reminder(path, env)}
+        return _explain_context(path, env)
     return None
 
 

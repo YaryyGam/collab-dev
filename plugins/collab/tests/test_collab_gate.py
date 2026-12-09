@@ -878,8 +878,9 @@ class PostToolUseTracking(GateTestCase):
     def test_first_change_of_each_file_asks_for_explanation(self):
         state = gated_state(stage="agreed")
         out = self.post(state, "Write", file_path=str(self.project / "pkg" / "a.py"))
-        self.assertEqual(out["decision"], "block")
-        reminder = out["reason"]
+        self.assertNotIn("decision", out)  # a reminder, not a blocking answer: no "hook reported a problem"
+        self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "PostToolUse")
+        reminder = out["hookSpecificOutput"]["additionalContext"]
         self.assertIn("pkg/a.py", reminder)
         self.assertIn("in plain words", reminder)
         self.assertIsNone(self.post(state, "Edit", file_path=str(self.project / "pkg" / "a.py")))
@@ -1267,7 +1268,9 @@ class ExplanationMode(GateTestCase):
         self.assertTrue(g.explaining(state))
 
     def test_first_change_of_a_file_asks_for_its_explanation(self):
-        self.assertEqual(self.edit(self.a, "t1")["decision"], "block")
+        out = self.edit(self.a, "t1")
+        self.assertNotIn("decision", out)
+        self.assertIn("a.py", out["hookSpecificOutput"]["additionalContext"])
         self.assertIsNone(self.edit(self.a, "t2"))
         self.assertIsNone(self.edit(str(self.project / ".collab" / "notes.md"), "t3"))
         self.assertEqual(self.state.changed_files, [self.a])
