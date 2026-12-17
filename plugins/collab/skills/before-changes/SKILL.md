@@ -49,3 +49,5 @@ In the developer's language:
 6. **Not checked**: consumers outside the repository (other services, mobile apps, published clients), dynamic access that could not be traced.
 
 End with a question: is the updated plan right, and should anything be dropped or added.
+
+For the report, put the whole answer into one message, the last one of your turn: the plugin saves that message word for word to `.collab/plans/`, so the developer and later sessions can come back to it.

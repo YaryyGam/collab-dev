@@ -24,4 +24,6 @@ Do not write or change any files while answering this command: the developer cho
 6. **Key concepts:** briefly explain the concepts the developer needs in order to make the choice, using examples from this project. Explain it at a level that helps them choose, not as a lecture.
 7. **Hand the choice back:** ask which option the developer picks and why. In the collaborative modes, remind them to confirm it in their own words: `/collab:agree <which approach and why>`; the restatement is their comprehension check, so don't write it for them. In the explanation mode (`mode=explanation` in the `[collab]` status) their answer in the chat is enough: implement the chosen option then, explaining every changed file, or suggest `/collab:plan` if the work is large enough for stages.
 
+After studying the project, put the whole answer into one message, the last one of your turn: the plugin saves that message word for word to `.collab/options/`, so the developer and later sessions can come back to it.
+
 Size it to the task: for a small task, two options and a few lines each are enough.

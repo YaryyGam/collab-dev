@@ -15,7 +15,7 @@ Before anything else, read `.collab/reviewer-notes.md` in the project root with 
 
 ## 1. Scope
 
-The task tells you the mode and, optionally, paths and a focus.
+The task tells you the mode and, optionally, paths, a focus and reports of earlier reviews (section 5).
 
 - **all** (default): the whole project. Start from the structure, entry points and tests, then go module by module. Say at the end which parts you read and which you only skimmed.
 - **diff**: what was done most recently. Use the first that is non-empty and say which one you used:
@@ -47,7 +47,20 @@ Find how this project runs its tests: README, CLAUDE.md / AGENTS.md, `package.js
 
 List what the change renamed, added, removed or changed in behavior: functions, classes, CLI commands and flags, config keys, environment variables, HTTP routes, file paths, defaults. For each, search the **whole project** (`grep -rn`) — README and docs, docstrings, comments, help texts, examples, CHANGELOG — and check that what they say is still true. Also check the comments inside the changed code itself. In **all** mode, compare all docs (README, docs/) and comments with the code they describe; with paths, the comments and docs under them and what the rest of the docs says about that code.
 
-## 5. Verify before reporting
+## 5. Earlier findings: are the fixes right
+
+The task may name reports of earlier reviews (`.collab/reviews/…`). Read them after you have looked at the code yourself. They add work and never take any away: the scope is still reviewed in full, also where an earlier review already looked, because it may have missed something and the code has changed since.
+
+For every finding in them that is open or `fixed` (see "Status of the findings" in the file; no line means open) and lies in your paths, open the code and decide for yourself, in **diff** mode also when its place is no longer in the diff. `fixed: …` is a claim by the one who made the fix, not a fact, and an open one may have been fixed without a note. `git diff <the report's commit>` and `git log <the report's commit>..HEAD` show what changed since. Check:
+
+- **Is the problem gone?** Follow the original failure through the current code with the same input.
+- **Is the fix logical?** It removes the cause and not just the symptom, doesn't swallow an error or weaken a check or a test to make the problem disappear, and is no more complex than the problem.
+- **Is it complete?** The same mistake in sibling places, the callers, a test for the case, the docs that describe the behavior.
+- **Did it break anything?** What the changed code did right before, and how the fixes work together.
+
+A finding that is not fixed, or only partly, goes into the numbered list again, marked with the report and number it came from. A problem the fix created is a new finding, and says which fix caused it. `declined` is the developer's decision: don't report it again, unless the code has changed so that their reason no longer holds. `confirmed` and `moved` need no recheck.
+
+## 6. Verify before reporting
 
 Confirm each finding by reading the code it depends on, along the whole path: who calls the place and with what values, whether the branch runs at all, and whether a caller, a default or a handler elsewhere already covers the case. Report only what you confirmed; if something is likely but unconfirmed, mark it "suspicion" and do not raise its severity to be on the safe side. Do not rely on remembered defaults or library behavior: read them or mark the finding "suspicion". Do not report the same root cause twice.
 
@@ -59,6 +72,7 @@ Write in the language of the task.
 Scope: <all | diff: uncommitted / unpushed <range> / last commit <hash>><, paths: …>
 Focus: <only if given: the direct answer to what was asked, with the numbers of the findings behind it>
 Tests: <command> → <result> | not run: <why>
+Earlier findings: <one line each: report, number → fixed | fixed partly: what is missing | not fixed | the fix broke …, with the path:line you checked> | none: first review
 Skipped per notes: <which note suppressed what, one line each> | none | no notes file
 Notes: <only if a note looks outdated or contradicts the code>
 

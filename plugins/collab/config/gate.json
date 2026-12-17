@@ -26,6 +26,10 @@
     "extensions": [".md", ".markdown", ".txt", ".rst", ".adoc", ".csv", ".log"],
     "not_documents": ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", "SKILL.md", "requirements.txt", "CMakeLists.txt", "robots.txt"]
   },
+  "save_documents": {
+    "enabled": true,
+    "min_chars": 400
+  },
   "task_tools": {
     "auto_enable": true
   },

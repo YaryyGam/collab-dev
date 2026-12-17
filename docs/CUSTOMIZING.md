@@ -42,6 +42,7 @@ An empty list `[]` turns the reminder off (the rule in the output style remains)
 
 - `explain_min_chars` (200): how long a text naming a file must be to count as its explanation along the way.
 - `explain_section_pattern`: the heading of the review section for files not explained along the way (no longer used by the check itself).
+- `save_documents`: what the hook saves to `.collab/` by itself (review reports, plans, options, final reviews). `"enabled": false` turns it off; `min_chars` (400) is the shortest reply that counts as the answer to `/collab:plan`, `/collab:before-changes` or `/collab:explain` rather than a question back.
 - `review_line_min_chars` (default 30, may be added to `gate.json`): how much text besides the file name a table row or list item of the review needs to count as covering the file; a heading naming the file always counts.
 - `edit_only`: which shell constructs count as writing file contents in an open unit — `target_commands` (tee-like commands whose first argument is the file), `flag_writes` (in-place flags), `inline_write_markers` and `powershell_write_markers`. Redirections into the project are always checked. Tests: `EditOnlyInOpenUnit` in `tests/test_collab_gate.py`.
 

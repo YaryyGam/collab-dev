@@ -1243,7 +1243,7 @@ class ExplanationMode(GateTestCase):
 
     def test_the_checks_work(self):
         for name, args in (("explain", "how to cache"), ("map", ""), ("before-changes", ""), ("note", "no prod db yet"),
-                           ("status", "")):
+                           ("review-pr", "feature/x check the rounding"), ("status", "")):
             out, _ = self.command(self.state, f"collab:{name}", args)
             self.assertNotIn("decision", out, name)
             self.assertIn("mode=explanation", out["hookSpecificOutput"]["additionalContext"])
@@ -1414,6 +1414,178 @@ class Reports(GateTestCase):
         g.run("session-start", {"session_id": "s", "source": "startup"}, self.env)
         self.assertIsNone(g.run("pre-tool-use", {"session_id": "s", **event}, self.env))
         self.assertEqual(g.load_state(self.env, "s").documents, [str(self.project / "report.md")])
+
+
+class ReviewPr(GateTestCase):
+    """/collab:review-pr: needs a pull request; keeps the stage; its worktree under .collab/ never shows in git."""
+
+    def test_needs_a_pull_request(self):
+        out, journal = self.command(gated_state(), "collab:review-pr", "  ")
+        self.assertEqual((out["decision"], journal), ("block", []))
+        self.assertIn("/collab:review-pr <PR link", out["reason"])
+
+    def test_works_in_every_stage_and_keeps_it(self):
+        for stage in ("discussing", "agreed", "off"):
+            state = gated_state(stage=stage)
+            with self.subTest(stage=stage):
+                out, journal = self.command(state, "collab:review-pr", "feature/x into dev")
+                self.assertIn("pull request", out["hookSpecificOutput"]["additionalContext"])
+                self.assertEqual((state.stage, journal), (stage, [("review-pr", "feature/x into dev")]))
+
+    def test_the_gate_lets_the_checkout_through_and_git_does_not_see_it(self):
+        git = lambda *args: subprocess.run(["git", "-C", str(self.project), *args], check=True,  # noqa: E731
+                                           capture_output=True, text=True, env={**os.environ, **GIT_ENV}).stdout
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "start")
+        event = {"session_id": "s", "command_name": "collab:review-pr", "command_args": "feature/x"}
+        g.run("user-prompt-expansion", event, self.env)
+        add = "git -c core.hooksPath=/dev/null worktree add --detach .collab/pr-feature-x HEAD"
+        remove = "git worktree remove --force .collab/pr-feature-x"
+        for command in ("git fetch --no-tags origin refs/pull/12/head && git rev-parse FETCH_HEAD", add, remove,
+                        "git -C .collab/pr-12 merge-tree --write-tree abc def"):
+            for state in (gated_state(), gated_state(stage="agreed", agreement="x", planned=True, paused=True)):
+                self.assertIsNone(self.pre(state, "Bash", command=command), command)
+        git(*add.split()[1:])
+        self.assertEqual(git("status", "--porcelain"), "")
+        git(*remove.split()[1:])
+        self.assertFalse((self.project / ".collab" / "pr-feature-x").exists())
+
+    def test_outside_git_claude_is_told_to_stop(self):
+        event = {"session_id": "s", "command_name": "collab:review-pr", "command_args": "12"}
+        out = g.run("user-prompt-expansion", event, self.env)
+        self.assertIn("not a git repository", out["hookSpecificOutput"]["additionalContext"])
+
+
+class SavedDocuments(GateTestCase):
+    """The hook keeps what the commands produce in .collab/, word for word."""
+
+    LONG = "Option 1: a TTL cache in the process. Option 2: Redis. I would take the first one. " * 8
+
+    def saved(self, folder):
+        return sorted((self.project / ".collab" / folder).glob("*.md"))
+
+    def agent_stop(self, agent_type, report, agent_id="af7d716053f24065b"):
+        return g.run("subagent-stop", {"session_id": "s", "agent_type": agent_type, "agent_id": agent_id,
+                                       "last_assistant_message": report}, self.env)
+
+    def typed(self, name, args=""):
+        return g.run("user-prompt-expansion", {"session_id": "s", "command_name": f"collab:{name}",
+                                               "command_args": args}, self.env)
+
+    def stop(self, message, **event):
+        return g.run("stop", {"session_id": "s", "last_assistant_message": message, **event}, self.env)
+
+    def test_review_reports_are_saved_word_for_word(self):
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        report = "Scope: diff: uncommitted\n\n1. [high] [bug] a.py:4 — `x > y` is inverted."
+        out = self.agent_stop("collab:reviewer", report)
+        path, = self.saved("reviews")
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("## Status of the findings", text)
+        self.assertTrue(text.endswith(f"## Report\n\n{report}\n"))
+        self.assertIn(f".collab/reviews/{path.name}", out["systemMessage"])
+        self.assertIn("/.collab/", (self.project / ".git" / "info" / "exclude").read_text(encoding="utf-8").splitlines())
+        self.agent_stop("collab:pr-reviewer", "PR: 12", agent_id="b2")
+        names = {p.name[18:]: p for p in self.saved("reviews")}  # without the time: the two may differ by a second
+        self.assertEqual(set(names), {"pr-review-b2.md", "review-af7d716053.md"})
+        pr = names["pr-review-b2.md"].read_text(encoding="utf-8")
+        self.assertTrue(pr.startswith("# /collab:review-pr\n"))
+        self.assertIn("\n- Code: ", text)
+        self.assertNotIn("\n- Code: ", pr)  # the branch checked out here is not the PR's
+
+    def test_a_second_stop_of_the_same_agent_adds_to_its_report(self):
+        self.agent_stop("collab:reviewer", "1. first")
+        path, = self.saved("reviews")
+        path.write_text(path.read_text(encoding="utf-8").replace("## Report", "1: fixed: a.py\n\n## Report"), encoding="utf-8")
+        self.agent_stop("collab:reviewer", "2. second")
+        self.assertEqual(self.saved("reviews"), [path])
+        text = path.read_text(encoding="utf-8")
+        for part in ("1: fixed: a.py", "1. first", "## Report, continued\n\n2. second"):
+            self.assertIn(part, text)
+
+    def test_other_agents_and_empty_reports_are_not_saved(self):
+        self.agent_stop("collab:impact", "found 3")
+        self.agent_stop("collab:reviewer", "")
+        self.assertFalse((self.project / ".collab").exists())
+
+    def test_answers_to_explain_and_plan_are_saved_once(self):
+        for name, args, folder in (("explain", "how to cache", "options"), ("before-changes", "", "plans"),
+                                   ("plan", "offset pagination with limit and offset, the table is small", "plans")):
+            with self.subTest(name=name):
+                count = len(self.saved(folder))
+                self.typed(name, args)
+                out = self.stop(self.LONG)
+                self.stop(self.LONG)  # the next turn is an ordinary one
+                self.assertEqual(len(self.saved(folder)), count + 1)
+                path = next(p for p in self.saved(folder) if p.stem.endswith(name))
+                self.assertIn(path.name, out["systemMessage"])
+                text = path.read_text(encoding="utf-8")
+                self.assertIn(self.LONG.strip(), text)
+                self.assertEqual(f"- Request: {args}\n" in text, bool(args))
+
+    def test_waits_for_agents_and_for_the_answer_to_a_question_back(self):
+        self.typed("before-changes")
+        self.stop(self.LONG, background_tasks=[{"id": "a", "type": "subagent", "status": "running"}])
+        self.assertEqual(self.saved("plans"), [])
+        self.stop("Which plan do you mean?")
+        self.stop(self.LONG)
+        self.assertEqual(len(self.saved("plans")), 1)
+        self.typed("explain", "x")
+        for message in ("Explain what?", "Never mind then.", self.LONG):  # the third turn is about something else
+            self.stop(message)
+        self.assertEqual(self.saved("options"), [])
+
+    def test_another_command_drops_the_wait(self):
+        self.typed("explain", "how to cache")
+        self.typed("agree", "a TTL cache in the process because there is one worker")
+        self.stop(self.LONG)
+        self.assertEqual(self.saved("options"), [])
+
+    def test_the_final_review_is_saved_with_the_agreement_and_what_was_added(self):
+        agreement = "a TTL cache in the process because there is one worker"
+        self.typed("agree", agreement)
+        state = g.load_state(self.env, "s")
+        state.changed_files = [str(self.project / "cache.py")]
+        g.save_state(self.env, "s", state)
+        out = self.stop("## Final review\nThe cache is in.")  # no Verification, cache.py not explained
+        self.assertEqual(out["decision"], "block")
+        out = self.stop("### Verification\nTests were not run.", stop_hook_active=True)
+        self.assertIn("unit of work closed", out["systemMessage"])
+        path, = self.saved("done")
+        text = path.read_text(encoding="utf-8")
+        for part in (f"- Agreement: {agreement}", "The cache is in.", "Tests were not run."):
+            self.assertIn(part, text)
+        self.assertEqual(g.load_state(self.env, "s").review_file, "")
+
+    def test_ordinary_turns_save_nothing(self):
+        g.save_state(self.env, "s", gated_state(mode="explanation"))
+        self.stop(self.LONG)
+        self.stop("## Final review\n" + self.LONG)
+        self.assertFalse((self.project / ".collab").exists())
+
+    def test_can_be_switched_off_and_does_not_follow_a_symlink(self):
+        elsewhere = Path(self._tmp.name) / "elsewhere"
+        elsewhere.mkdir()
+        (self.project / ".collab").symlink_to(elsewhere)
+        self.assertIsNone(self.agent_stop("collab:reviewer", "1. x"))
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        (self.project / ".collab").unlink()
+        self.env.config = {**CONFIG, "save_documents": {"enabled": False}}
+        self.assertIsNone(self.agent_stop("collab:reviewer", "1. x"))
+        self.assertFalse((self.project / ".collab").exists())
+
+    def test_a_failed_save_does_not_keep_the_unit_open(self):
+        (self.project / ".collab").write_text("a file, not a folder", encoding="utf-8")
+        g.save_state(self.env, "s", gated_state(stage="agreed", agreement="x"))
+        out = self.stop("## Final review\n### Verification\nTests were not run.")
+        self.assertIn("could not save", out["systemMessage"])
+        self.assertEqual(g.load_state(self.env, "s").stage, "discussing")
+
+    def test_a_new_session_is_pointed_to_what_was_saved(self):
+        start = lambda: g.decide_session_start({"source": "startup"}, None, self.env)[0]["hookSpecificOutput"]["additionalContext"]  # noqa: E731
+        self.assertNotIn("Saved from earlier work", start())
+        self.agent_stop("collab:reviewer", "1. x")
+        self.assertIn(f"reviews/ (1, latest {self.saved('reviews')[0].name})", start())
 
 
 class TaskTools(GateTestCase):

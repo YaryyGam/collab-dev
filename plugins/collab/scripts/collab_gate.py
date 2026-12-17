@@ -16,7 +16,7 @@ import signal
 import subprocess
 import sys
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -145,6 +145,10 @@ class SessionState:
     branch_seen: str = ""
     # reports and other documents this session created without an agreement (session-wide): they stay editable
     documents: list = field(default_factory=list)
+    # what Stop still has to save to .collab/: the answer to a command in SAVED_REPLIES, {"command", "args", "turns"}
+    to_save: dict = field(default_factory=dict)
+    # the saved final review of the open unit, when Stop asked to add what it lacked: the addition goes there too
+    review_file: str = ""
 
     @property
     def changes(self) -> int:
@@ -160,6 +164,7 @@ class SessionState:
         self.paused = False
         self.stage_anchors = {}
         self.review_sent_back = False
+        self.review_file = ""
 
     def close_unit(self) -> None:
         if self.stage in OPEN_STAGES:
@@ -233,8 +238,8 @@ def collab_file_target(path: str, cwd: Path, env: Env) -> bool:
 NOTES_PATH = COLLAB_DIR / "reviewer-notes.md"  # relative to the project root
 NOTES_HEADER = (
     "# Reviewer notes\n\n"
-    "Rules from the developer for /collab:review: the reviewer reads this file before every review and does not\n"
-    "report what a note covers. Added only with /collab:note <rule>; edit or delete lines here by hand.\n"
+    "Rules from the developer for /collab:review and /collab:review-pr: the reviewer reads this file before every\n"
+    "review and does not report what a note covers. Added only with /collab:note <rule>; edit or delete lines here by hand.\n"
     "Kept out of git through .git/info/exclude.\n\n"
 )
 
@@ -293,6 +298,125 @@ def exclude_from_git(env: Env, rel_path: Path, directory: bool = False) -> bool:
         with open(exclude, "a", encoding="utf-8") as f:
             f.write(("" if not existing or existing.endswith("\n") else "\n") + entry + "\n")
     return True
+
+
+# What the developer gets from the plugin's commands is kept in .collab/, word for word, so it outlives the
+# session. The hook writes it, not Claude: it happens every time and costs no tokens. The session state stays in
+# env.data_dir on purpose: .collab/ is open to Claude, and the stage must not be.
+REVIEWS, PLANS, OPTIONS, DONE = "reviews", "plans", "options", "done"
+SAVED_FOLDERS = {
+    REVIEWS: "review reports with the status of each finding",
+    PLANS: "plans and checks of what they would break",
+    OPTIONS: "solution options that were compared",
+    DONE: "finished units of work: the agreement and the final review",
+}
+SAVED_REPLIES = {"plan": PLANS, "before-changes": PLANS, "explain": OPTIONS}  # command → folder of its answer
+REVIEW_AGENTS = {  # agent → (name of the report's file, the command behind it)
+    "collab:reviewer": ("review", "/collab:review"),
+    "collab:pr-reviewer": ("pr-review", "/collab:review-pr"),
+}
+REPORT_STATUS = (
+    "## Status of the findings\n\n"
+    "One line per finding once something happened to it; a finding without a line is open.\n"
+    "`<number>: fixed: what was changed, where` | `declined: the developer's reason` | `confirmed in <later report>` | "
+    "`moved to <later report>, finding <number>`\n\n"
+)
+
+
+def _code_version(env: Env) -> str:
+    """The branch and commit a document was made on: "main at 1b2c3d4, with uncommitted changes"."""
+    ok, commit = _git(env, "rev-parse", "--short", "HEAD", timeout=2)
+    if not ok:
+        return "not a git repository, or no commits yet"
+    ok, ref = _git(env, "symbolic-ref", "--quiet", "--short", "HEAD", timeout=2)
+    _, changes = _git(env, "status", "--porcelain", timeout=2)
+    return (f"{ref.strip() if ok else 'detached HEAD'} at {commit.strip()}"
+            + (", with uncommitted changes" if changes.strip() else ""))
+
+
+def save_document(env: Env, folder: str, name: str, title: str, text: str, about: dict | None = None) -> Path | None:
+    """Write a new .collab/<folder>/<time>-<name>.md: title, what it is about, the text word for word.
+    Returns its path, or None when saving is off in gate.json or .collab is a symlink to somewhere else."""
+    if not env.config.get("save_documents", {}).get("enabled", True) or collab_dir(env).is_symlink():
+        return None
+    directory = collab_dir(env) / folder
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d-%H%M%S")
+    path, n = directory / f"{stamp}-{name}.md", 2
+    while path.exists():
+        path, n = directory / f"{stamp}-{name}-{n}.md", n + 1
+    facts = {"Date": time.strftime("%Y-%m-%d %H:%M"), "Code": _code_version(env), **(about or {})}
+    head = f"# {title}\n\n" + "".join(f"- {key}: {value}\n" for key, value in facts.items() if value)
+    path.write_text(f"{head}\n{text.strip()}\n", encoding="utf-8")
+    exclude_from_git(env, COLLAB_DIR, directory=True)
+    return path
+
+
+def _saved_notice(env: Env, path: Path | None) -> str:
+    return f"collab: saved to {path.relative_to(env.project_dir).as_posix()}" if path else ""
+
+
+def save_review_report(event: dict, env: Env) -> dict | None:
+    """SubagentStop: keep the report of a review agent. An agent that stops more than once (it was sent a
+    follow-up) has its later texts appended, so the statuses written in between are not lost."""
+    name, command = REVIEW_AGENTS.get(event.get("agent_type") or "", ("", ""))
+    report = (event.get("last_assistant_message") or "").strip()
+    if not name or not report:
+        return None
+    agent = re.sub(r"[^A-Za-z0-9]", "", event.get("agent_id") or "")[:10]
+    earlier = sorted((collab_dir(env) / REVIEWS).glob(f"*-{name}-{agent}.md")) if agent else []
+    if earlier:
+        with open(earlier[-1], "a", encoding="utf-8") as f:
+            f.write(f"\n## Report, continued\n\n{report}\n")
+        return None
+    # a pull request's commits are in its report: the branch checked out here is another one
+    about = {"Code": ""} if name == "pr-review" else {}
+    path = save_document(env, REVIEWS, f"{name}-{agent}" if agent else name, command,
+                         REPORT_STATUS + "## Report\n\n" + report, about)
+    return {"systemMessage": _saved_notice(env, path)} if path else None
+
+
+def save_replies(event: dict, before: SessionState, state: SessionState, out: dict | None, env: Env) -> str:
+    """Stop: keep the final review of a unit of work and the answer to a command in SAVED_REPLIES.
+    `before` is the state decide_stop started from, `out` its answer. Returns a notice for the developer."""
+    message = (event.get("last_assistant_message") or "").strip()
+    sent_back = (out or {}).get("decision") == "block"
+    in_unit = before.stage in OPEN_STAGES and not explaining(before)
+    path = None
+    if in_unit and before.review_file and event.get("stop_hook_active"):  # the part the review lacked
+        review = env.project_dir / before.review_file
+        if review.exists():
+            with open(review, "a", encoding="utf-8") as f:
+                f.write(f"\n{message}\n")
+    elif in_unit and re.search(env.config["review_heading_pattern"], message, re.M):
+        path = save_document(env, DONE, "final-review", "Finished unit of work", message,
+                             {"Agreement": " ".join(before.agreement.split())})
+        if path and sent_back:
+            state.review_file = path.relative_to(env.project_dir).as_posix()
+    elif state.to_save and not sent_back and not event.get("background_tasks"):  # else the answer is still to come
+        command, args = state.to_save["command"], state.to_save["args"]
+        if len(message) >= env.config.get("save_documents", {}).get("min_chars", 400):
+            path = save_document(env, SAVED_REPLIES[command], command, f"/collab:{command}", message,
+                                 {"Request": " ".join(args.split())})
+            state.to_save = {}
+        else:  # a short reply is a question back: the answer comes after the developer's next message, or not at all
+            state.to_save["turns"] -= 1
+            if state.to_save["turns"] <= 0:
+                state.to_save = {}
+    return _saved_notice(env, path)
+
+
+def _saved_pointer(env: Env) -> str:
+    """A line for the session start about what earlier sessions left in .collab/."""
+    found = []
+    for folder, what in SAVED_FOLDERS.items():
+        files = sorted((collab_dir(env) / folder).glob("*.md"))
+        if files:
+            found.append(f"{folder}/ ({len(files)}, latest {files[-1].name}): {what}")
+    if not found:
+        return ""
+    return (f"\n\nSaved from earlier work with the plugin in {COLLAB_DIR.as_posix()}/: " + "; ".join(found) + ". Read the "
+            "relevant file when the developer refers to that work or continues it; the code is right where they disagree.")
 
 
 TASK_TOOLS_VAR = "CLAUDE_CODE_ENABLE_TODO_TOOLS"
@@ -988,7 +1112,7 @@ def decide_session_start(event: dict, state: SessionState | None, env: Env) -> t
     # resume/compact keep the unit in progress; a new or cleared conversation starts fresh
     if state is None or event.get("source") in ("startup", "clear"):
         state = SessionState(mode=env.default_mode)
-    text = mode_rules(env, state.mode) + "\n\n" + status_line(state) + _map_pointer(env)
+    text = mode_rules(env, state.mode) + "\n\n" + status_line(state) + _map_pointer(env) + _saved_pointer(env)
     return _context("SessionStart", text), state
 
 
@@ -1052,6 +1176,16 @@ def decide_command(event: dict, state: SessionState, env: Env) -> tuple[dict | N
         note = (f"The developer asked for a project map. Write it to {MAP_PATH.as_posix()} (writable in every stage, "
                 "kept out of git). Follow the command's instructions.")
         return _context("UserPromptExpansion", note + "\n\n" + status_line(state)), [("map", args)]
+
+    if name == "review-pr":  # works in every stage: the PR is checked out into .collab/, the code stays as it is
+        if not args:
+            return _block("Say which pull request to review: /collab:review-pr <PR link | number | branch> "
+                          "[into <base branch>] [what to check], for example /collab:review-pr feature/refunds "
+                          "check the rounding"), []
+        note = ("The developer asked for an independent review of a pull request. Do not change project files or switch "
+                f"branches: check the PR out under {COLLAB_DIR.as_posix()}/ (kept out of git). Follow the command's "
+                "instructions.")
+        return _context("UserPromptExpansion", note + "\n\n" + status_line(state)), [("review-pr", args)]
 
     if name == "before-changes":  # analysis in every stage: the stage and the gate stay as they are
         note = ("The developer asked what the planned change could break, before it is made. This is analysis: do not "
@@ -1538,6 +1672,8 @@ def _closed_message(agreement: str) -> str:
 # --------------------------------------------------------------------------- #
 
 def run(event_name: str, event: dict, env: Env) -> dict | None:
+    if event_name == "subagent-stop":  # no session state involved: parallel agents may stop at the same time
+        return save_review_report(event, env)
     session_id = event.get("session_id", "")
     state = load_state(env, session_id)
 
@@ -1565,6 +1701,7 @@ def run(event_name: str, event: dict, env: Env) -> dict | None:
         out, journal = decide_command(event, state, env)
         for kind, detail in journal:
             append_journal(env, session_id, kind, detail)
+            state.to_save = {"command": kind, "args": detail, "turns": 2} if kind in SAVED_REPLIES else {}
             if kind == "note" and not write_reviewer_note(env, detail):
                 out["hookSpecificOutput"]["additionalContext"] += (
                     "\nThe project is not a git repository, so the notes file could not be excluded from git: "
@@ -1573,6 +1710,10 @@ def run(event_name: str, event: dict, env: Env) -> dict | None:
                 out["hookSpecificOutput"]["additionalContext"] += (
                     "\nThe project is not a git repository, so the map could not be excluded from git: "
                     "tell the developer.")
+            if kind == "review-pr" and not exclude_from_git(env, COLLAB_DIR, directory=True):
+                out["hookSpecificOutput"]["additionalContext"] += (
+                    "\nThe project is not a git repository, so there is no pull request to fetch: tell the developer "
+                    "and stop.")
     elif event_name == "pre-tool-use":
         known = len(state.documents)
         out = decide_pre_tool_use(event, state, env)
@@ -1587,7 +1728,15 @@ def run(event_name: str, event: dict, env: Env) -> dict | None:
                 and in_collab_dir(path, Path(event.get("cwd") or env.project_dir), env)):
             exclude_from_git(env, COLLAB_DIR, directory=True)
     elif event_name == "stop":
+        before = replace(state)
         out = decide_stop(event, state, env)
+        try:
+            notice = save_replies(event, before, state, out, env)
+        except OSError as exc:  # a full disk or a read-only project must not keep the unit of work open
+            notice = f"collab: could not save to {COLLAB_DIR.as_posix()}/: {exc}"
+        if notice:
+            out = out or {}
+            out["systemMessage"] = "\n".join(filter(None, (out.get("systemMessage"), notice)))
     else:
         raise ValueError(f"unknown event {event_name!r}")
 

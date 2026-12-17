@@ -40,6 +40,10 @@ Then, for each stage, after the developer's go-ahead:
 
 After the last stage, give the final review (`## Final review`, with a `### Verification` section) instead of a question.
 
+## The saved plan
+
+The plugin saves the message that shows the plan, word for word, to `.collab/plans/` (the newest `*-plan.md`), in every mode, so the plan survives the session. Put the whole plan into one message, the last one of your turn. If the plan changes later (the developer corrects it, a stage is added), update that file too.
+
 ## When the task tools are missing
 
 The plan lives in tasks so that it survives a long session and the plugin can pause after each stage. Before step 2, check that `TaskCreate` and `TaskUpdate` are among your tools. If they are only listed as deferred tools, load them first (`ToolSearch` with `select:TaskCreate,TaskUpdate,TaskList,TaskGet`) and go on as usual.
