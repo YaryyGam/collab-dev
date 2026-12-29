@@ -100,6 +100,24 @@ BRANCH_MESSAGE = (
 )
 BRANCH_HINT = ("collab: your branch is behind its upstream: tell Claude whether to pull first "
                "or go on with the current version.")
+REVIEW_STARTED_MESSAGE = (
+    "The report comes first and the developer decides: show every finding with its proposed solution and the "
+    "recommendations, ask which to fix and how, and stop. Changes to project files are blocked until they reply, "
+    "also if the command's text asks to fix things."
+)
+REVIEW_HELD_MESSAGE = (
+    "collab: this change was not made: a review ends with a report, and the developer has not decided yet what to fix "
+    "and how. Don't fix anything and don't try another way. Show them every finding with its proposed solution and "
+    "the recommendations, ask which to fix and how, and stop; their reply lifts the block. (Writing under .collab/, "
+    "such as the status of earlier findings, is not blocked.)"
+)
+REVIEW_HINT = "collab: changes wait for your decision on the review: tell Claude which findings to fix and how"
+REVIEW_ANSWERED_MESSAGE = (
+    "collab: the developer replied after a review was started, so the review no longer holds changes back. If the "
+    "reply is their decision on the findings, fix only the ones they named, the way they chose (a number alone means "
+    "the solution the report proposes), and leave the rest open. A question or a remark is not a decision: answer it, "
+    "fix nothing, and ask again which findings to fix and how. If it is about something else, just do that."
+)
 # Prompts that start changes: the branch check fetches for them even if it fetched a moment ago.
 CHANGE_START_COMMANDS = ("/collab:agree", "/collab:plan", "/collab:skip", "/collab:resume", "/collab:before-changes")
 
@@ -149,6 +167,11 @@ class SessionState:
     to_save: dict = field(default_factory=dict)
     # the saved final review of the open unit, when Stop asked to add what it lacked: the addition goes there too
     review_file: str = ""
+    # a review was started or its report arrived: project changes wait for the developer's next message, in every
+    # mode and stage (session-wide, outlives units)
+    review_pending: bool = False
+    # the findings of a report Claude has not relayed yet, {"number", "place"}: Stop checks that its reply shows them
+    review_findings: list = field(default_factory=list)
 
     @property
     def changes(self) -> int:
@@ -376,6 +399,46 @@ def save_review_report(event: dict, env: Env) -> dict | None:
     return {"systemMessage": _saved_notice(env, path)} if path else None
 
 
+# "1. [high] [bug] src/a.py:42 — …", also with Markdown around it: "**1. [high]** `src/a.py:42` …"
+_FINDING = re.compile(r"^[ \t>#*-]*(\d+)\.[ \t*`]*\[(?:high|medium|low|improvement)\](.*)$", re.M | re.I)
+_PLACE = re.compile(r"([^\s`*()\[\]]+\.\w+):(\d+)")
+
+
+def findings_in(report: str) -> list:
+    """The numbered findings and recommendations of a review report: [{"number": "1", "place": "src/a.py:42"}].
+    place is "" when the line names no path:line."""
+    found = []
+    for number, rest in _FINDING.findall(report):
+        place = _PLACE.search(rest)
+        found.append({"number": number, "place": place.group(0) if place else ""})
+    return found
+
+
+def _shows_finding(text: str, finding: dict) -> bool:
+    """Whether a text of Claude's relays the finding: it has the place (a.py:42), or an item or a table row with
+    the finding's number and, when the place is known, the file's name somewhere."""
+    path, _, line = finding["place"].rpartition(":")
+    if path and re.search(rf"(?<![\w.]){re.escape(Path(path).name)}:{line}(?!\d)", text):
+        return True
+    numbered = re.search(rf"^[ \t>#*|-]*{finding['number']}(?:[.):*]|[ \t]*\|)", text, re.M)
+    return bool(numbered) and (not path or _names_file(text, path))
+
+
+def hold_for_review(event: dict, env: Env) -> None:
+    """SubagentStop: a review agent handed in its report. From here on project changes wait for the developer,
+    however the review was started, and Stop checks that the findings are shown."""
+    report = (event.get("last_assistant_message") or "").strip()
+    if (event.get("agent_type") or "") not in REVIEW_AGENTS or not report:
+        return
+    session_id = event.get("session_id", "")
+    findings = findings_in(report)
+    # read and write back at once: other hooks of the session may be running (a background review)
+    state = load_state(env, session_id) or SessionState(mode=env.default_mode)
+    state.review_pending = True
+    state.review_findings += [f for f in findings if f not in state.review_findings]
+    save_state(env, session_id, state)
+
+
 def save_replies(event: dict, before: SessionState, state: SessionState, out: dict | None, env: Env) -> str:
     """Stop: keep the final review of a unit of work and the answer to a command in SAVED_REPLIES.
     `before` is the state decide_stop started from, `out` its answer. Returns a notice for the developer."""
@@ -503,6 +566,14 @@ def explaining(state: SessionState) -> bool:
 
 
 def status_line(state: SessionState) -> str:
+    line = _stage_line(state)
+    if state.review_pending:
+        line += ("\nReview: waiting for the developer's decision; changes to project files are blocked until they have "
+                 "seen the findings and replied which to fix and how.")
+    return line
+
+
+def _stage_line(state: SessionState) -> str:
     if explaining(state):
         return (
             f"[collab] mode={EXPLANATION}: nothing is blocked (no agreement, no git permission, no plan pauses, "
@@ -1130,22 +1201,45 @@ def decide_user_prompt(event: dict, state: SessionState, env: Env) -> dict | Non
     if not from_developer(event, env):  # the pause, a git permission and a branch question wait for the developer
         return _context("UserPromptSubmit", status_line(state))
     state.git_grant = {}  # an unused git permission does not outlive the turn it was given for
+    answered = REVIEW_ANSWERED_MESSAGE + "\n\n" if state.review_pending else ""
+    state.review_pending = False  # like the plan pause: whether the reply is a decision is Claude's call
     if explaining(state):  # each developer message starts a fresh set of changes to explain
         state.changed_files, state.change_anchors = [], {}
-        return _context("UserPromptSubmit", status_line(state))
+        return _context("UserPromptSubmit", answered + status_line(state))
     if state.paused and state.stage in OPEN_STAGES:
         # any reply lifts the pause; whether it means "go on" or "fix this" is Claude's call
         state.paused = False
         state.stage_anchors = {}
-        return _context("UserPromptSubmit", RESUMED_MESSAGE + "\n\n" + status_line(state))
-    return _context("UserPromptSubmit", status_line(state))
+        return _context("UserPromptSubmit", answered + RESUMED_MESSAGE + "\n\n" + status_line(state))
+    return _context("UserPromptSubmit", answered + status_line(state))
+
+
+REVIEW_COMMANDS = ("review", "review-pr")
+# Commands with which the developer moves on after a review; the others (status, note, explain…) keep it waiting.
+REVIEW_DECISIONS = ("agree", "plan", "skip", "resume", "off", "commit", "push", "git")
 
 
 def decide_command(event: dict, state: SessionState, env: Env) -> tuple[dict | None, list]:
-    """Handle a /collab:<name> typed by the developer. Returns (output, journal entries)."""
+    """Handle a /collab:<name> typed by the developer. Returns (output, journal entries).
+    Here: which commands start and end the wait for a decision on a review; the rest is in _run_command."""
     plugin, _, name = (event.get("command_name") or "").rpartition(":")
     if plugin != "collab":
         return None, []
+    held = state.review_pending
+    if name in REVIEW_COMMANDS:
+        state.review_pending = True
+    elif name in REVIEW_DECISIONS:
+        state.review_pending = False
+    out, journal = _run_command(name, event, state, env)
+    if (out or {}).get("decision") == "block":  # the command was rejected: nothing has changed
+        state.review_pending = held
+    elif held and not state.review_pending and name != "off":
+        extra = out["hookSpecificOutput"]
+        extra["additionalContext"] = REVIEW_ANSWERED_MESSAGE + "\n\n" + extra["additionalContext"]
+    return out, journal
+
+
+def _run_command(name: str, event: dict, state: SessionState, env: Env) -> tuple[dict | None, list]:
     args = (event.get("command_args") or "").strip()
     min_words = env.config.get("min_agree_words", 6)
 
@@ -1177,6 +1271,11 @@ def decide_command(event: dict, state: SessionState, env: Env) -> tuple[dict | N
                 "kept out of git). Follow the command's instructions.")
         return _context("UserPromptExpansion", note + "\n\n" + status_line(state)), [("map", args)]
 
+    if name == "review":  # works in every stage: it only reads
+        note = ("The developer asked for an independent review. Follow the command's instructions. "
+                + REVIEW_STARTED_MESSAGE)
+        return _context("UserPromptExpansion", note + "\n\n" + status_line(state)), [("review", args)]
+
     if name == "review-pr":  # works in every stage: the PR is checked out into .collab/, the code stays as it is
         if not args:
             return _block("Say which pull request to review: /collab:review-pr <PR link | number | branch> "
@@ -1184,7 +1283,7 @@ def decide_command(event: dict, state: SessionState, env: Env) -> tuple[dict | N
                           "check the rounding"), []
         note = ("The developer asked for an independent review of a pull request. Do not change project files or switch "
                 f"branches: check the PR out under {COLLAB_DIR.as_posix()}/ (kept out of git). Follow the command's "
-                "instructions.")
+                "instructions. " + REVIEW_STARTED_MESSAGE)
         return _context("UserPromptExpansion", note + "\n\n" + status_line(state)), [("review-pr", args)]
 
     if name == "before-changes":  # analysis in every stage: the stage and the gate stay as they are
@@ -1314,9 +1413,15 @@ def decide_pre_tool_use(event: dict, state: SessionState, env: Env) -> dict | No
     # (any letter case: on macOS and Windows REVIEWER-NOTES.md is the same file)
     if tool in SHELL_TOOLS and NOTES_PATH.name in command.lower() and shell_write_reason(tool, command, env.config):
         return _deny(NOTES_PROTECT_MESSAGE)
-    if explaining(state):  # the only rules left are the two above: the plugin's state and the reviewer notes
-        return None
     cwd = Path(event.get("cwd") or env.project_dir)
+    if state.review_pending:  # in every mode and stage: after a review the developer decides first
+        change = _project_change(tool, tool_input, cwd, state, env)
+        if change:
+            by_command = not explaining(state) and state.stage == "discussing"
+            return _deny(f"{REVIEW_HELD_MESSAGE} (detected: {change})",
+                         REVIEW_HINT + (" (/collab:skip fix findings 1, 3)." if by_command else "."))
+    if explaining(state):  # the only rules left: the plugin's state, the reviewer notes, the decision on a review
+        return None
     # .collab/ (the project map, analysis, reports) is Claude's folder, not code: writable in every stage,
     # also on a plan pause and while the branch question is open
     if tool in write_tools and in_collab_dir(_tool_path(tool_input), cwd, env):
@@ -1364,6 +1469,28 @@ def decide_pre_tool_use(event: dict, state: SessionState, env: Env) -> dict | No
                                     collab_file)
         if reason:
             return _deny(f"{GATE_MESSAGE} (detected: {reason})", _gate_hint(state))
+    return None
+
+
+def _project_change(tool: str, tool_input: dict, cwd: Path, state: SessionState, env: Env) -> str | None:
+    """What in the project this call would change while a review waits for the developer, or None. Not counted:
+    .collab/, a new report document, anything outside the project (a scratch copy the reviewer tests on)."""
+    def outside(target: str) -> bool:
+        if not target or target == "Q" or target.startswith("$"):
+            return False  # unknown
+        path = Path(_native_path(target)).expanduser()
+        return not _is_inside(str(path if path.is_absolute() else cwd / path), env.project_dir)
+
+    def safe(target: str) -> bool:
+        return (outside(target) or in_collab_dir(target, cwd, env)
+                or is_report(target, cwd, state, env, register=True))
+
+    if tool in env.config["write_tools"]:
+        path = _tool_path(tool_input)
+        return None if path and safe(path) else f"{tool} {_shown(path, env)}"
+    if tool in SHELL_TOOLS:
+        return shell_write_reason(tool, tool_input.get("command") or "", env.config, safe_target=safe,
+                                  own_target=lambda target: outside(target) or collab_file_target(target, cwd, env))
     return None
 
 
@@ -1619,7 +1746,32 @@ def _stop_explaining(event: dict, state: SessionState, env: Env) -> dict | None:
     )
 
 
+def _stop_hidden_findings(event: dict, state: SessionState, env: Env) -> dict | None:
+    """The turn may end once the developer has been shown every finding of the review report: the report itself
+    reaches only Claude. Asked once per report."""
+    findings, state.review_findings = state.review_findings, []
+    message = event.get("last_assistant_message") or ""
+    hidden = [f for f in findings if not _shows_finding(message, f)]
+    if hidden:  # shown earlier in the turn, before a tool call?
+        texts = [value for kind, value in _transcript_events(event.get("transcript_path") or "") or [] if kind == "text"]
+        hidden = [f for f in hidden if not any(_shows_finding(text, f) for text in texts)]
+    if not hidden:
+        return None
+    listed = ", ".join(f"{f['number']} ({f['place']})" if f["place"] else f["number"] for f in hidden)
+    return _block(
+        f"collab: the review report has findings your reply does not show: {listed}. The developer sees only your "
+        "replies, not the reviewer's report. Give them these findings as the reviewer wrote them: the place, what is "
+        "wrong, why it matters, the proposed solution. Don't repeat the ones you have shown, don't fix anything, and "
+        "end by asking which findings to fix and how.",
+        "Stop",
+    )
+
+
 def decide_stop(event: dict, state: SessionState, env: Env) -> dict | None:
+    if state.review_findings:
+        out = _stop_hidden_findings(event, state, env)
+        if out:
+            return out
     if explaining(state):
         return _stop_explaining(event, state, env)
     if state.stage not in OPEN_STAGES:
@@ -1648,8 +1800,8 @@ def decide_stop(event: dict, state: SessionState, env: Env) -> dict | None:
             )
         return None
 
-    if state.changes == 0 or retrying or _ends_with_question(message):
-        return None
+    if state.changes == 0 or retrying or state.review_pending or _ends_with_question(message):
+        return None  # a review waiting for the developer's decision is a valid stop, like a question
     if event.get("background_tasks"):  # waiting for a background command or agent: the turn resumes when it reports
         return None
     return _block(
@@ -1672,7 +1824,8 @@ def _closed_message(agreement: str) -> str:
 # --------------------------------------------------------------------------- #
 
 def run(event_name: str, event: dict, env: Env) -> dict | None:
-    if event_name == "subagent-stop":  # no session state involved: parallel agents may stop at the same time
+    if event_name == "subagent-stop":
+        hold_for_review(event, env)  # first: a failed save must not open the changes
         return save_review_report(event, env)
     session_id = event.get("session_id", "")
     state = load_state(env, session_id)

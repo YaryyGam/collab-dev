@@ -1243,12 +1243,11 @@ class ExplanationMode(GateTestCase):
 
     def test_the_checks_work(self):
         for name, args in (("explain", "how to cache"), ("map", ""), ("before-changes", ""), ("note", "no prod db yet"),
+                           ("review", "diff"), ("review", "src/billing check the rounding"),
                            ("review-pr", "feature/x check the rounding"), ("status", "")):
             out, _ = self.command(self.state, f"collab:{name}", args)
             self.assertNotIn("decision", out, name)
             self.assertIn("mode=explanation", out["hookSpecificOutput"]["additionalContext"])
-        for args in ("diff", "src/billing check the rounding"):  # no hook: the skill runs as is
-            self.assertEqual(self.command(self.state, "collab:review", args), (None, []))
 
     def test_plan_is_still_gated_when_the_plugin_is_off(self):
         self.command(self.state, "collab:off")
@@ -1454,6 +1453,128 @@ class ReviewPr(GateTestCase):
         event = {"session_id": "s", "command_name": "collab:review-pr", "command_args": "12"}
         out = g.run("user-prompt-expansion", event, self.env)
         self.assertIn("not a git repository", out["hookSpecificOutput"]["additionalContext"])
+
+
+class ReviewDecision(GateTestCase):
+    """A review ends with a report: until the developer replies nothing in the project changes, in any mode, and
+    the reply that ends the turn shows every finding."""
+
+    REPORT = ("Scope: all\n\n"
+              "1. [high] [bug] src/a.py:42 — the condition is inverted.\n   Solution: swap the operands.\n"
+              "**2. [medium] [docs]** `README.md:7` — the flag was renamed.\n\n"
+              "Recommendations (not defects):\n"
+              "3. [improvement] src/b.py:9 — the same check is written twice.\n")
+    STATES = ({"mode": "explanation"}, {}, {"stage": "agreed", "agreement": "x"}, {"stage": "skipped"}, {"stage": "off"})
+
+    def setUp(self):
+        super().setUp()
+        self.a = str(self.project / "src" / "a.py")
+
+    def reviewed(self, agent="collab:reviewer", report=None, **fields):
+        g.save_state(self.env, "s", gated_state(**{"mode": "explanation", **fields}))
+        g.run("subagent-stop", {"session_id": "s", "agent_type": agent, "agent_id": "a1",
+                                "last_assistant_message": self.REPORT if report is None else report}, self.env)
+        return g.load_state(self.env, "s")
+
+    def stop(self, state, message, **event):
+        return g.decide_stop({"last_assistant_message": message, **event}, state, self.env)
+
+    def test_the_command_holds_changes_until_the_developer_replies_in_every_mode(self):
+        for name, args in (("review", "diff fix what you find"), ("review-pr", "feature/x")):
+            for fields in self.STATES:
+                with self.subTest(name=name, **fields):
+                    state = gated_state(**fields)
+                    out, _ = self.command(state, f"collab:{name}", args)
+                    self.assertIn("The report comes first", out["hookSpecificOutput"]["additionalContext"])
+                    self.assertIn("Review: waiting for the developer", g.status_line(state))
+                    for tool, tool_input in (("Edit", {"file_path": self.a}), ("Write", {"file_path": self.a}),
+                                             ("Bash", {"command": "sed -i 's/a/b/' src/a.py"}),
+                                             ("Bash", {"command": "git commit -am fix"})):
+                        self.assertEqual(self.decision(self.pre(state, tool, **tool_input)), "deny", (tool, tool_input))
+                    g.decide_user_prompt({"prompt": "<task-notification>done</task-notification>"}, state, self.env)
+                    self.assertTrue(state.review_pending)
+                    out = g.decide_user_prompt({"prompt": "fix 1"}, state, self.env)
+                    self.assertIn("fix only the ones they named", out["hookSpecificOutput"]["additionalContext"])
+                    self.assertFalse(state.review_pending)
+
+    def test_after_the_reply_the_explanation_mode_changes_files_again(self):
+        state = self.reviewed()
+        self.assertEqual(self.decision(self.pre(state, "Edit", file_path=self.a)), "deny")
+        g.decide_user_prompt({"prompt": "1, 2b"}, state, self.env)
+        self.assertIsNone(self.pre(state, "Edit", file_path=self.a))
+        out = g.decide_user_prompt({"prompt": "now add a test"}, state, self.env)  # said once
+        self.assertNotIn("replied after a review", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_a_report_holds_changes_however_the_review_was_started(self):
+        for agent in g.REVIEW_AGENTS:
+            self.assertTrue(self.reviewed(agent).review_pending)
+        self.assertFalse(self.reviewed("collab:impact").review_pending)
+        self.assertFalse(self.reviewed(report="").review_pending)
+        self.env.config = {**CONFIG, "save_documents": {"enabled": False}}  # not tied to saving the report
+        self.assertTrue(self.reviewed().review_pending)
+
+    def test_the_review_itself_and_its_bookkeeping_go_on(self):
+        state = self.reviewed()
+        reviews = self.project / ".collab" / "reviews"
+        self.assertIsNone(self.pre(state, "Edit", file_path=str(next(reviews.glob("*.md")))))
+        self.assertIsNone(self.pre(state, "Write", file_path=str(self.project / "review-report.md")))
+        self.assertIsNone(self.pre(state, "Write", file_path=str(Path(self._tmp.name) / "scratch.py")))
+        for command in ("git diff HEAD", "python3 -m pytest -q 2>&1 | tail -5", "mkdir -p /tmp/check && cp src/a.py /tmp/check/",
+                        "pytest > /tmp/check/out.log", "git worktree remove --force .collab/pr-12"):
+            self.assertIsNone(self.pre(state, "Bash", command=command), command)
+        for command in ("rm src/a.py", "cp /tmp/check/a.py src/a.py", "echo x > src/a.py", "echo x >> $OUT"):
+            self.assertEqual(self.decision(self.pre(state, "Bash", command=command)), "deny", command)
+
+    def test_which_commands_are_a_decision(self):
+        words = "swap the operands in the condition of a.py"
+        for name, args in (("skip", "fix findings 1, 3"), ("agree", words), ("plan", words), ("commit", ""), ("off", "")):
+            state = gated_state(review_pending=True)
+            out, _ = self.command(state, f"collab:{name}", args)
+            self.assertFalse(state.review_pending, name)
+            context = out["hookSpecificOutput"]["additionalContext"]
+            self.assertEqual("fix only the ones they named" in context, name != "off", name)
+            self.assertNotIn("Review: waiting", context)
+        for name, args in (("status", ""), ("note", "accepted on purpose"), ("explain", "finding 2"), ("mode", "explanation"),
+                           ("on", ""), ("done", ""), ("agree", "too short"), ("git", "status")):  # the last two are rejected
+            state = gated_state(review_pending=True)
+            self.command(state, f"collab:{name}", args)
+            self.assertTrue(state.review_pending, name)
+        state = gated_state(mode="explanation", review_pending=True)
+        self.command(state, "collab:skip", "fix findings 1")  # not needed in this mode, so rejected
+        self.assertTrue(state.review_pending)
+
+    def test_the_developer_is_told_what_to_type(self):
+        for fields, command in (({"mode": "explanation"}, False), ({}, True), ({"stage": "agreed"}, False)):
+            hint = self.pre(gated_state(review_pending=True, **fields), "Edit", file_path=self.a)["systemMessage"]
+            self.assertIn("which findings to fix", hint)
+            self.assertEqual("/collab:skip" in hint, command)
+
+    def test_findings_are_read_from_the_report(self):
+        self.assertEqual(g.findings_in(self.REPORT), [
+            {"number": "1", "place": "src/a.py:42"}, {"number": "2", "place": "README.md:7"},
+            {"number": "3", "place": "src/b.py:9"}])
+        self.assertEqual(g.findings_in("Scope: all\n\n1. Read the README first.\nNothing found."), [])
+        self.assertEqual(g.findings_in("### 4. [low] [test] nothing covers the retry"), [{"number": "4", "place": ""}])
+
+    def test_the_turn_does_not_end_with_findings_the_developer_has_not_seen(self):
+        for fields in self.STATES:
+            with self.subTest(**fields):
+                state = self.reviewed(**{"mode": "collaborative", **fields})
+                out = self.stop(state, "The review is done: 1. src/a.py:42 is inverted. What should I fix?")
+                self.assertEqual(out["decision"], "block")
+                self.assertIn("2 (README.md:7), 3 (src/b.py:9)", out["reason"])
+                self.assertNotIn("src/a.py:42", out["reason"])
+                self.assertIsNone(self.stop(state, "Here they are.", stop_hook_active=True))  # asked once
+                self.assertTrue(state.review_pending)
+
+    def test_a_shown_report_ends_the_turn(self):
+        table = "| 1 | high | `a.py`, line 42 |\n| 2 | medium | README.md |\n| 3 | improvement | b.py |\n\nPick the numbers."
+        for message in (self.REPORT, table):
+            self.assertIsNone(self.stop(self.reviewed(stage="agreed", mode="collaborative", changed_files=["x.py"]), message))
+        transcript = Path(self._tmp.name) / "transcript.jsonl"
+        transcript.write_text(json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": self.REPORT}, {"type": "tool_use", "id": "t1", "name": "Edit", "input": {}}]}}) + "\n")
+        self.assertIsNone(self.stop(self.reviewed(), "Which ones do I fix?", transcript_path=str(transcript)))
 
 
 class SavedDocuments(GateTestCase):
